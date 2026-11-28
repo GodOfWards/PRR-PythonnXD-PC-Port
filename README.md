@@ -57,7 +57,7 @@ Your original APK and `com.ea.games.r3_row` folder are never modified. Everythin
 | CPU | Intel Core i3-6100 / AMD Ryzen 3 1200 | Intel Core i5-10400 / AMD Ryzen 5 3600 |
 | RAM | 4 GB | 8 GB |
 | Graphics | Intel UHD 620 / NVIDIA GTX 750 / AMD R7 260 | NVIDIA GTX 1050 / AMD RX 560 |
-| Storage | 5 GB free space | 8 GB free space (SSD recommended) |
+| Storage | 10 GB free space | 10 GB free space |
 
 ## FAQ
 
@@ -135,6 +135,7 @@ Built with help from these open-source projects:
 - [madler/zlib](https://github.com/madler/zlib): ZIP inflation, PNG dumps, and save backups
 - [richgel999/rg-etc1](https://github.com/richgel999/rg-etc1): ETC1 texture decoding
 - [nothings/stb](https://github.com/nothings/stb): `stb_image.h`
+- [Project Resurrection](https://prr3.devel60.net/): A revival project the port used for online functionality and the recommended distributor to play with the port
 
 ## License
 
