@@ -96,7 +96,7 @@ If you already have the full game data and still get stuck on "Downloading asset
 Turning on **Verbose logs** under **Graphics** prints a `[RR3] Depot profile:` line on startup showing the detected GPU format, UI tier, `apk_res` status, and `cache_build` ID, which helps narrow down what mismatched.
 
 ### Is it done?
-Some fixes are still ongoing, online implementation (Project Resurrection's Online Functionality) is coming soon.
+Not yet, some bugs, compatibility, performance are still worked on, online implementation (Project Resurrection Online Functionality) is coming soon.
 
 ### Will you make the port for Linux and macOS?
 Windows is the focus right now, though a Linux port is possible later since most of the core runtime (`Dynarmic`, `SDL2`, `zlib`) is already cross-platform and only the Windows-specific layers (Win32 launcher, DirectWrite, ANGLE D3D11, and Win32 memory calls) need Linux equivalents. Community PRs are welcome.
