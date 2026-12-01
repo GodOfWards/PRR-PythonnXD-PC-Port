@@ -66,9 +66,10 @@ foreach(dll ${RR3_RUNTIME_DLLS})
     configure_file("${dll}" "${CMAKE_BINARY_DIR}/${dll_name}" COPYONLY)
 endforeach()
 
-# ---- Core config + distribution tools + updater library ----
+# ---- Core config + distribution tools + updater + Discord RPC library ----
 add_library(rr3_config_lib STATIC
     src/config.cpp
+    src/discord_rpc.cpp
     src/dist_tools.cpp
     src/updater.cpp
 )
@@ -203,6 +204,7 @@ target_link_libraries(rr3_pc PRIVATE
     ole32
     shell32
     uxtheme
+    winmm
 )
 target_compile_definitions(rr3_pc PRIVATE SDL_MAIN_HANDLED)
 if(MSVC)

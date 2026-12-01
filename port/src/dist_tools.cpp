@@ -345,20 +345,73 @@ bool EnsureApkResExtracted(const std::filesystem::path& apk_path,
                            const std::filesystem::path& userdata_dir,
                            std::string& out_status) {
     std::error_code ec;
-    if (std::filesystem::is_regular_file(readonly_files_dir / "apk" / "res" / "asset_list_base.txt", ec)) {
-        out_status = "APK res/ already present in game data folder.";
+    const bool has_apk = !apk_path.empty() && std::filesystem::is_regular_file(apk_path, ec);
+    const auto apk_out = userdata_dir / "apk";
+    const auto stamp_path = apk_out / ".apk_source.txt";
+
+    // Build a fast fingerprint (filename + file size + last write time) so switching APKs
+    // (e.g. Project Resurrection APK over original EA game data, or RR3 v7.6.0) always refreshes
+    // userdata/apk/res/ instead of reusing stale resources from a different build.
+    std::string apk_sig;
+    if (has_apk) {
+        const auto sz = std::filesystem::file_size(apk_path, ec);
+        const auto mt = std::filesystem::last_write_time(apk_path, ec).time_since_epoch().count();
+        apk_sig = apk_path.filename().string() + "|" + std::to_string(sz) + "|" + std::to_string(mt);
+    }
+
+    const bool has_ro_res =
+        std::filesystem::is_regular_file(readonly_files_dir / "apk" / "res" / "asset_list_base.txt", ec);
+    // If readonly_files_dir already contains apk/res/ AND matches the same RR3 generation (v14.0.1
+    // stock or compatible modded build), prefer it so mixing a v14.0.1/PRR APK with stock EA data
+    // stays consistent with .depot (no spurious 460 MB download prompts). For different RR3 versions
+    // (e.g. v7.6.0) or data packs without files/apk/res/ (e.g. Project Resurrection zips), extract
+    // the APK's own inner resource ZIP into userdata/apk/res/ and refresh whenever the APK changes.
+    bool same_gen_as_ro = false;
+    if (has_ro_res && has_apk) {
+        const auto ro_cache = readonly_files_dir / ".depot" / "asset_list_base.txtCache.txt";
+        if (std::filesystem::is_regular_file(ro_cache, ec)) {
+            std::string fname = apk_path.filename().string();
+            std::transform(fname.begin(), fname.end(), fname.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            // Detect whether APK ships an incompatible older/custom generation (e.g. 7.6.0 vs 14.0.1)
+            // by checking whether work_bins or APK name is v14.0.1/PRR. Even more reliably: check if
+            // the inner ZIP is v14.0.1-style (res/xR.zip) or if the APK's arm64 libRealRacing3.so
+            // isn't needed to override matching files/apk/res/.
+            same_gen_as_ro = (fname.find("14.0") != std::string::npos || fname.find("b62") != std::string::npos ||
+                              fname.find("prr") != std::string::npos);
+        }
+    }
+    if (has_ro_res && (!has_apk || same_gen_as_ro)) {
+        // Clear any stale unpacked userdata/apk/res/ left over from another RR3 version (e.g. v7.6.0).
+        if (!userdata_dir.empty() && std::filesystem::is_directory(apk_out / "res", ec)) {
+            std::filesystem::remove_all(apk_out / "res", ec);
+            std::filesystem::remove(stamp_path, ec);
+        }
+        out_status = "APK res/ present in game data folder.";
         return true;
     }
     if (!userdata_dir.empty() &&
-        std::filesystem::is_regular_file(userdata_dir / "apk" / "res" / "asset_list_base.txt", ec)) {
-        out_status = "APK res/ already unpacked in userdata/apk/res.";
-        return true;
+        std::filesystem::is_regular_file(apk_out / "res" / "asset_list_base.txt", ec)) {
+        if (!has_apk) {
+            out_status = "APK res/ already unpacked in userdata/apk/res.";
+            return true;
+        }
+        std::ifstream sf(stamp_path);
+        std::string saved_sig;
+        if (sf.is_open() && std::getline(sf, saved_sig) && saved_sig == apk_sig) {
+            out_status = "APK res/ up to date in userdata/apk/res.";
+            return true;
+        }
     }
-    if (apk_path.empty() || !std::filesystem::is_regular_file(apk_path, ec)) {
-        out_status = "Missing files/apk/res/ and no APK found to extract res/xR.zip.";
+    if (!has_apk) {
+        out_status = "Missing files/apk/res/ and no APK found to extract inner resource ZIP.";
         return false;
     }
     if (userdata_dir.empty()) {
+        if (std::filesystem::is_regular_file(readonly_files_dir / "apk" / "res" / "asset_list_base.txt", ec)) {
+            out_status = "APK res/ present in game data folder.";
+            return true;
+        }
         out_status = "No writable userdata_dir available for APK res/ extraction.";
         return false;
     }
@@ -484,10 +537,17 @@ bool EnsureApkResExtracted(const std::filesystem::path& apk_path,
 
     size_t extracted_count = 0;
     std::string err;
-    const auto apk_out = userdata_dir / "apk";
+    // Clear stale unpacked APK res/ when switching APK builds so mismatched shaders/lists never linger.
+    if (std::filesystem::is_directory(apk_out / "res", ec)) {
+        std::filesystem::remove_all(apk_out / "res", ec);
+    }
     if (!ExtractZipBufferToDir(zip_ptr, zip_len, apk_out, extracted_count, err)) {
         out_status = err;
         return false;
+    }
+    {
+        std::ofstream sf(stamp_path, std::ios::trunc);
+        if (sf.is_open()) sf << apk_sig << "\n";
     }
 
     out_status = "Unpacked " + std::to_string(extracted_count) + " APK resource files from " +
@@ -637,18 +697,16 @@ GameDataStatus CheckGameDataStatus(const PcConfig& cfg) {
     st.has_save_data = (st.save_file_count > 0);
 
     std::ostringstream oss;
-    if (st.has_libs && (st.hash_matches || st.is_patched_14_0_1) && st.has_depot) {
-        oss << "Ready to play (RR3 v14.0.1"
-            << (st.is_patched_14_0_1 ? " modded" : "")
+    if (st.has_libs && st.has_depot) {
+        const char* build_tag = st.hash_matches ? "RR3 v14.0.1"
+                                                : (st.is_patched_14_0_1 ? "RR3 v14.0.1 modded" : "RR3 custom version");
+        oss << "Ready to play (" << build_tag
             << " · " << DepotGpuFormatToString(st.depot_profile.gpu_format)
             << " · UI " << DepotGuiTierToDirName(st.depot_profile.gui_tier) << ")";
     } else if (!st.has_libs && !st.has_depot) {
         oss << "Setup required: select your Real Racing 3 APK to extract libraries and select com.ea.games.r3_row data folder.";
     } else if (!st.has_libs) {
         oss << "Missing ARM64 libraries: browse for Real Racing 3 APK and click Extract.";
-    } else if (!st.hash_matches) {
-        oss << "Warning: libRealRacing3.so SHA-256 differs from v14.0.1 (" << st.rr3_sha256.substr(0, 12) << "...).";
-        if (!st.has_depot) oss << " Also missing .depot game data folder.";
     } else {
         oss << "Libraries OK, but .depot folder was not found in Game Data path.";
     }

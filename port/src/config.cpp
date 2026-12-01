@@ -355,6 +355,9 @@ PcConfig LoadConfig(const std::filesystem::path& path) {
             else if (key == "auto_install_updates") cfg.auto_install_updates = ParseBool(val);
             else if (key == "skipped_update_version") cfg.skipped_update_version = val;
             else if (key == "online_mode") cfg.online_mode = ParseBool(val);
+            else if (key == "discord_rpc") cfg.discord_rpc = ParseBool(val);
+            else if (key == "discord_app_id") cfg.discord_app_id = val;
+            else if (key == "ui_theme") cfg.ui_theme = val;
         } catch (const std::exception&) {
             // Keep default value on malformed numeric INI entry
         }
@@ -423,7 +426,16 @@ bool SaveConfig(const std::filesystem::path& path, const PcConfig& cfg) {
     }
     out << "\n[network]\n"
         << "# online_mode: true enables Cloudcell HTTP and sockets (needed for Project Resurrection online)\n"
-        << "online_mode=" << (cfg.online_mode ? "true" : "false") << "\n";
+        << "online_mode=" << (cfg.online_mode ? "true" : "false") << "\n"
+        << "\n[discord]\n"
+        << "discord_rpc=" << (cfg.discord_rpc ? "true" : "false") << "\n";
+    if (!cfg.discord_app_id.empty()) {
+        out << "discord_app_id=" << cfg.discord_app_id << "\n";
+    }
+    if (!cfg.ui_theme.empty()) {
+        out << "\n[ui]\n"
+            << "ui_theme=" << cfg.ui_theme << "\n";
+    }
 
     if (!cfg.apk_path.empty() || !cfg.readonly_files_dir.empty() ||
         !cfg.userdata_dir.empty() || !cfg.work_bins_dir.empty()) {

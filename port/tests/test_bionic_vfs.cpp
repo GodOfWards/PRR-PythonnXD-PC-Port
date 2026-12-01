@@ -305,6 +305,46 @@ void TestAarch64StringMemStubsAndMergedDir() {
     cpu.CallGuest(fn_memmove, {reinterpret_cast<uint64_t>(ov), reinterpret_cast<uint64_t>(ov + 5), 33});
     for (int i = 0; i < 33; ++i) CHECK(ov[i] == static_cast<uint8_t>(i));
 
+    // Test LP64 zlib shims (compress2 / uncompress / inflateInit_ / inflate / inflateEnd)
+    uint64_t fn_comp2 = loader.FindHostSymbol("compress2");
+    uint64_t fn_uncomp = loader.FindHostSymbol("uncompress");
+    uint64_t fn_inf_init = loader.FindHostSymbol("inflateInit_");
+    uint64_t fn_inf = loader.FindHostSymbol("inflate");
+    uint64_t fn_inf_end = loader.FindHostSymbol("inflateEnd");
+    CHECK(fn_comp2 && fn_uncomp && fn_inf_init && fn_inf && fn_inf_end);
+    const char zmsg[] = "RR3_v7.6.0_shader_source_2dimage_vsh_payload_test_0123456789";
+    uint8_t zcomp[256]{}, zuncomp[256]{};
+    uint64_t zcomp_len = sizeof(zcomp);
+    uint64_t zuncomp_len = sizeof(zuncomp);
+    CHECK(static_cast<int>(cpu.CallGuest(fn_comp2, {
+        reinterpret_cast<uint64_t>(zcomp), reinterpret_cast<uint64_t>(&zcomp_len),
+        reinterpret_cast<uint64_t>(zmsg), sizeof(zmsg), 6
+    })) == 0);
+    CHECK(zcomp_len > 0 && zcomp_len < sizeof(zcomp));
+    CHECK(static_cast<int>(cpu.CallGuest(fn_uncomp, {
+        reinterpret_cast<uint64_t>(zuncomp), reinterpret_cast<uint64_t>(&zuncomp_len),
+        reinterpret_cast<uint64_t>(zcomp), zcomp_len
+    })) == 0);
+    CHECK(zuncomp_len == sizeof(zmsg) && std::memcmp(zuncomp, zmsg, sizeof(zmsg)) == 0);
+    // Test LP64 112-byte z_stream inflate roundtrip
+    alignas(8) uint8_t lp64_zs[112]{};
+    uint8_t zinf_out[256]{};
+    uint64_t p_in = reinterpret_cast<uint64_t>(zcomp);
+    uint32_t a_in = static_cast<uint32_t>(zcomp_len);
+    uint64_t p_out = reinterpret_cast<uint64_t>(zinf_out);
+    uint32_t a_out = sizeof(zinf_out);
+    std::memcpy(lp64_zs + 0, &p_in, 8);
+    std::memcpy(lp64_zs + 8, &a_in, 4);
+    std::memcpy(lp64_zs + 24, &p_out, 8);
+    std::memcpy(lp64_zs + 32, &a_out, 4);
+    CHECK(static_cast<int>(cpu.CallGuest(fn_inf_init, {reinterpret_cast<uint64_t>(lp64_zs), 0, 112})) == 0);
+    int irc = static_cast<int>(cpu.CallGuest(fn_inf, {reinterpret_cast<uint64_t>(lp64_zs), 4 /* Z_FINISH */}));
+    CHECK(irc == 1 /* Z_STREAM_END */);
+    uint64_t total_out = 0;
+    std::memcpy(&total_out, lp64_zs + 40, 8);
+    CHECK(total_out == sizeof(zmsg) && std::memcmp(zinf_out, zmsg, sizeof(zmsg)) == 0);
+    CHECK(static_cast<int>(cpu.CallGuest(fn_inf_end, {reinterpret_cast<uint64_t>(lp64_zs)})) == 0);
+
     std::filesystem::remove_all(tmp_ro);
     std::filesystem::remove_all(tmp_ud);
     std::printf("  [PASS] test_aarch64_string_mem_stubs_and_merged_dir\n");

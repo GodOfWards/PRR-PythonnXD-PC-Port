@@ -19,4 +19,5 @@ dist/
 *.dat
 *.bak
 *.png
+!port/assets/rr3_icon.png
 *.zip

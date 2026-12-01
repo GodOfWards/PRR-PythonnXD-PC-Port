@@ -1379,7 +1379,19 @@ void GlesBridge::RegisterSymbols(ElfLoader& loader) {
         glColorMask(static_cast<GLboolean>(c.GetW(0)), static_cast<GLboolean>(c.GetW(1)),
                     static_cast<GLboolean>(c.GetW(2)), static_cast<GLboolean>(c.GetW(3)));
     });
-    fn("glCompileShader", [](CpuContext& c) { glCompileShader(c.GetW(0)); });
+    fn("glCompileShader", [](CpuContext& c) {
+        GLuint sh = c.GetW(0);
+        glCompileShader(sh);
+        GLint ok = 1;
+        glGetShaderiv(sh, GL_COMPILE_STATUS, &ok);
+        static int s_err_count = 0;
+        if (!ok && s_err_count < 16) {
+            ++s_err_count;
+            char log[512]{};
+            glGetShaderInfoLog(sh, sizeof(log), nullptr, log);
+            std::fprintf(stderr, "[GLES] Shader %u compile FAILED: %s\n", sh, log);
+        }
+    });
     fn("glCompressedTexImage2D", [this](CpuContext& c) {
         GLenum target = c.GetW(0);
         GLint level = static_cast<GLint>(c.GetW(1));
@@ -1596,7 +1608,19 @@ void GlesBridge::RegisterSymbols(ElfLoader& loader) {
     fn("glIsShader", [](CpuContext& c) { c.SetW(0, glIsShader(c.GetW(0))); });
     fn("glIsTexture", [](CpuContext& c) { c.SetW(0, glIsTexture(c.GetW(0))); });
     fn("glLineWidth", [](CpuContext& c) { glLineWidth(c.GetS(0)); });
-    fn("glLinkProgram", [](CpuContext& c) { glLinkProgram(c.GetW(0)); });
+    fn("glLinkProgram", [](CpuContext& c) {
+        GLuint prog = c.GetW(0);
+        glLinkProgram(prog);
+        GLint ok = 1;
+        glGetProgramiv(prog, GL_LINK_STATUS, &ok);
+        static int s_err_count = 0;
+        if (!ok && s_err_count < 16) {
+            ++s_err_count;
+            char log[512]{};
+            glGetProgramInfoLog(prog, sizeof(log), nullptr, log);
+            std::fprintf(stderr, "[GLES] Program %u link FAILED: %s\n", prog, log);
+        }
+    });
     fn("glPixelStorei", [](CpuContext& c) { glPixelStorei(c.GetW(0), static_cast<GLint>(c.GetW(1))); });
     fn("glPolygonOffset", [](CpuContext& c) { glPolygonOffset(c.GetS(0), c.GetS(1)); });
     fn("glReadPixels", [](CpuContext& c) {

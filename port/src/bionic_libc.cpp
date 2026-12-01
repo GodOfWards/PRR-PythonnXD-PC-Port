@@ -2,6 +2,7 @@
 #include "config.h"
 
 #include <dynarmic/interface/A64/a64.h>
+#include <zlib.h>
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
@@ -167,6 +168,51 @@ struct LinuxHostent {
     int32_t  h_length;
     uint64_t h_addr_list;
 };
+
+// AArch64 LP64 zlib z_stream layout (112 bytes; uLong is 8 bytes on Linux arm64, 4 bytes on Win64).
+struct LinuxZStream {
+    uint64_t next_in;     // +0
+    uint32_t avail_in;    // +8
+    uint32_t _pad0;       // +12
+    uint64_t total_in;    // +16
+    uint64_t next_out;    // +24
+    uint32_t avail_out;   // +32
+    uint32_t _pad1;       // +36
+    uint64_t total_out;   // +40
+    uint64_t msg;         // +48
+    uint64_t state;       // +56 (stores host z_stream*)
+    uint64_t zalloc;      // +64
+    uint64_t zfree;       // +72
+    uint64_t opaque;      // +80
+    int32_t  data_type;   // +88
+    uint32_t _pad2;       // +92
+    uint64_t adler;       // +96
+    uint64_t reserved;    // +104
+};
+static_assert(sizeof(LinuxZStream) == 112, "AArch64 LP64 z_stream must be 112 bytes");
+static_assert(offsetof(LinuxZStream, total_in) == 16, "total_in offset mismatch");
+static_assert(offsetof(LinuxZStream, total_out) == 40, "total_out offset mismatch");
+static_assert(offsetof(LinuxZStream, state) == 56, "state offset mismatch");
+static_assert(offsetof(LinuxZStream, adler) == 96, "adler offset mismatch");
+
+void SyncZStreamToHost(const LinuxZStream* g, z_stream* h) {
+    h->next_in = reinterpret_cast<Bytef*>(g->next_in);
+    h->avail_in = static_cast<uInt>(g->avail_in);
+    h->next_out = reinterpret_cast<Bytef*>(g->next_out);
+    h->avail_out = static_cast<uInt>(g->avail_out);
+}
+
+void SyncZStreamFromHost(const z_stream* h, LinuxZStream* g) {
+    g->next_in = reinterpret_cast<uint64_t>(h->next_in);
+    g->avail_in = static_cast<uint32_t>(h->avail_in);
+    g->total_in = static_cast<uint64_t>(h->total_in);
+    g->next_out = reinterpret_cast<uint64_t>(h->next_out);
+    g->avail_out = static_cast<uint32_t>(h->avail_out);
+    g->total_out = static_cast<uint64_t>(h->total_out);
+    g->msg = reinterpret_cast<uint64_t>(h->msg);
+    g->data_type = h->data_type;
+    g->adler = static_cast<uint64_t>(h->adler);
+}
 
 bool CopyLinuxSockaddrToWin(const void* guest_sa, int len, sockaddr_storage& out_ss, int& out_len) {
     if (!guest_sa || len < 2 || len > static_cast<int>(sizeof(sockaddr_storage))) return false;
@@ -1861,6 +1907,7 @@ void BionicRuntime::RegisterAll() {
     fn("__open_2", do_open);
     fn("close", [](CpuContext& c) {
         int fd = static_cast<int>(c.GetW(0));
+        if (fd < 0) { tls_bionic_errno = 9; c.SetW(0, static_cast<uint32_t>(-1)); return; }
         if (CloseVirtSocket(fd)) { c.SetW(0, 0); return; }
         int r = _close(fd);
         if (r < 0) SyncErrno();
@@ -2997,6 +3044,266 @@ void BionicRuntime::RegisterAll() {
         size_t sz = static_cast<size_t>(c.GetW(3));
         const char* r = (src && dst) ? ::inet_ntop(af, src, dst, sz) : nullptr;
         c.SetX(0, reinterpret_cast<uint64_t>(r));
+    });
+
+    // ---- Additional libm / ctype / POSIX shims (needed by RR3 v7.6.0 & older/custom builds) ----
+    fn("sqrt", [](CpuContext& c) { c.SetD(0, std::sqrt(c.GetD(0))); });
+    fn("sqrtf", [](CpuContext& c) { c.SetS(0, std::sqrt(c.GetS(0))); });
+    fn("isalpha", [](CpuContext& c) { c.SetW(0, std::isalpha(static_cast<unsigned char>(c.GetW(0))) ? 1u : 0u); });
+    fn("isblank", [](CpuContext& c) {
+        int ch = static_cast<int>(c.GetW(0));
+        c.SetW(0, (ch == ' ' || ch == '\t') ? 1u : 0u);
+    });
+    fn("isprint", [](CpuContext& c) { c.SetW(0, std::isprint(static_cast<unsigned char>(c.GetW(0))) ? 1u : 0u); });
+    fn("isspace", [](CpuContext& c) { c.SetW(0, std::isspace(static_cast<unsigned char>(c.GetW(0))) ? 1u : 0u); });
+    fn("strncasecmp", [](CpuContext& c) {
+        const char* a = reinterpret_cast<const char*>(c.GetX(0));
+        const char* b = reinterpret_cast<const char*>(c.GetX(1));
+        size_t n = static_cast<size_t>(c.GetX(2));
+        c.SetW(0, static_cast<uint32_t>(_strnicmp(a ? a : "", b ? b : "", n)));
+    });
+    fn("vsprintf", [](CpuContext& c) {
+        char* buf = reinterpret_cast<char*>(c.GetX(0));
+        const char* fmt = reinterpret_cast<const char*>(c.GetX(1));
+        Aapcs64VaList copy = *reinterpret_cast<Aapcs64VaList*>(c.GetX(2));
+        auto r = ArgReader::FromVaList(&copy);
+        std::string s = FormatAapcs64(fmt, r);
+        if (buf) std::memcpy(buf, s.c_str(), s.size() + 1);
+        c.SetW(0, static_cast<uint32_t>(s.size()));
+    });
+    fn("chmod", [](CpuContext& c) { c.SetW(0, 0); });
+    fn("getuid", [](CpuContext& c) { c.SetW(0, 1000); });
+    fn("getgid", [](CpuContext& c) { c.SetW(0, 1000); });
+    fn("getegid", [](CpuContext& c) { c.SetW(0, 1000); });
+    fn("fork", [](CpuContext& c) { tls_bionic_errno = 38; c.SetW(0, static_cast<uint32_t>(-1)); });
+    fn("execl", [](CpuContext& c) { tls_bionic_errno = 38; c.SetW(0, static_cast<uint32_t>(-1)); });
+    fn("dup2", [](CpuContext& c) { tls_bionic_errno = 38; c.SetW(0, static_cast<uint32_t>(-1)); });
+    fn("waitpid", [](CpuContext& c) { tls_bionic_errno = 10; c.SetW(0, static_cast<uint32_t>(-1)); });
+    fn("kill", [](CpuContext& c) { c.SetW(0, 0); });
+    fn("socketpair", [](CpuContext& c) { tls_bionic_errno = 38; c.SetW(0, static_cast<uint32_t>(-1)); });
+    fn("tcgetattr", [](CpuContext& c) { tls_bionic_errno = 25; c.SetW(0, static_cast<uint32_t>(-1)); });
+    fn("tcsetattr", [](CpuContext& c) { tls_bionic_errno = 25; c.SetW(0, static_cast<uint32_t>(-1)); });
+    fn("getservbyname", [](CpuContext& c) { c.SetX(0, 0); });
+
+    // ---- libz.so shims (LP64 ABI-translated for dynamically-linked zlib in RR3 v7.6.0 & other builds) ----
+    fn("zlibVersion", [](CpuContext& c) {
+        c.SetX(0, reinterpret_cast<uint64_t>(::zlibVersion()));
+    });
+    fn("zError", [](CpuContext& c) {
+        c.SetX(0, reinterpret_cast<uint64_t>(::zError(static_cast<int>(c.GetW(0)))));
+    });
+    fn("crc32", [](CpuContext& c) {
+        uLong crc = static_cast<uLong>(c.GetX(0));
+        const Bytef* buf = reinterpret_cast<const Bytef*>(c.GetX(1));
+        uInt len = static_cast<uInt>(c.GetW(2));
+        c.SetX(0, static_cast<uint64_t>(::crc32(crc, buf, len)));
+    });
+    fn("adler32", [](CpuContext& c) {
+        uLong adl = static_cast<uLong>(c.GetX(0));
+        const Bytef* buf = reinterpret_cast<const Bytef*>(c.GetX(1));
+        uInt len = static_cast<uInt>(c.GetW(2));
+        c.SetX(0, static_cast<uint64_t>(::adler32(adl, buf, len)));
+    });
+    fn("compressBound", [](CpuContext& c) {
+        uLong src_len = static_cast<uLong>(c.GetX(0));
+        c.SetX(0, static_cast<uint64_t>(::compressBound(src_len)));
+    });
+    fn("uncompress", [](CpuContext& c) {
+        Bytef* dst = reinterpret_cast<Bytef*>(c.GetX(0));
+        auto* dst_len_lp64 = reinterpret_cast<uint64_t*>(c.GetX(1));
+        const Bytef* src = reinterpret_cast<const Bytef*>(c.GetX(2));
+        uint64_t src_len = c.GetX(3);
+        if (!dst || !dst_len_lp64 || !src) {
+            c.SetW(0, static_cast<uint32_t>(Z_STREAM_ERROR));
+            return;
+        }
+        uLongf host_dst_len = static_cast<uLongf>(std::min<uint64_t>(*dst_len_lp64, 0xFFFFFFFFULL));
+        int rc = ::uncompress(dst, &host_dst_len, src, static_cast<uLong>(src_len));
+        *dst_len_lp64 = static_cast<uint64_t>(host_dst_len);
+        c.SetW(0, static_cast<uint32_t>(rc));
+    });
+    fn("compress", [](CpuContext& c) {
+        Bytef* dst = reinterpret_cast<Bytef*>(c.GetX(0));
+        auto* dst_len_lp64 = reinterpret_cast<uint64_t*>(c.GetX(1));
+        const Bytef* src = reinterpret_cast<const Bytef*>(c.GetX(2));
+        uint64_t src_len = c.GetX(3);
+        if (!dst || !dst_len_lp64 || !src) {
+            c.SetW(0, static_cast<uint32_t>(Z_STREAM_ERROR));
+            return;
+        }
+        uLongf host_dst_len = static_cast<uLongf>(std::min<uint64_t>(*dst_len_lp64, 0xFFFFFFFFULL));
+        int rc = ::compress(dst, &host_dst_len, src, static_cast<uLong>(src_len));
+        *dst_len_lp64 = static_cast<uint64_t>(host_dst_len);
+        c.SetW(0, static_cast<uint32_t>(rc));
+    });
+    fn("compress2", [](CpuContext& c) {
+        Bytef* dst = reinterpret_cast<Bytef*>(c.GetX(0));
+        auto* dst_len_lp64 = reinterpret_cast<uint64_t*>(c.GetX(1));
+        const Bytef* src = reinterpret_cast<const Bytef*>(c.GetX(2));
+        uint64_t src_len = c.GetX(3);
+        int level = static_cast<int>(c.GetW(4));
+        if (!dst || !dst_len_lp64 || !src) {
+            c.SetW(0, static_cast<uint32_t>(Z_STREAM_ERROR));
+            return;
+        }
+        uLongf host_dst_len = static_cast<uLongf>(std::min<uint64_t>(*dst_len_lp64, 0xFFFFFFFFULL));
+        int rc = ::compress2(dst, &host_dst_len, src, static_cast<uLong>(src_len), level);
+        *dst_len_lp64 = static_cast<uint64_t>(host_dst_len);
+        c.SetW(0, static_cast<uint32_t>(rc));
+    });
+    fn("inflateInit_", [](CpuContext& c) {
+        auto* g = reinterpret_cast<LinuxZStream*>(c.GetX(0));
+        if (!g) { c.SetW(0, static_cast<uint32_t>(Z_STREAM_ERROR)); return; }
+        auto* h = new z_stream{};
+        SyncZStreamToHost(g, h);
+        int rc = ::inflateInit_(h, ZLIB_VERSION, static_cast<int>(sizeof(z_stream)));
+        if (rc == Z_OK) {
+            g->state = reinterpret_cast<uint64_t>(h);
+            SyncZStreamFromHost(h, g);
+        } else {
+            g->state = 0;
+            delete h;
+        }
+        c.SetW(0, static_cast<uint32_t>(rc));
+    });
+    fn("inflateInit2_", [](CpuContext& c) {
+        auto* g = reinterpret_cast<LinuxZStream*>(c.GetX(0));
+        int window_bits = static_cast<int>(c.GetW(1));
+        if (!g) { c.SetW(0, static_cast<uint32_t>(Z_STREAM_ERROR)); return; }
+        auto* h = new z_stream{};
+        SyncZStreamToHost(g, h);
+        int rc = ::inflateInit2_(h, window_bits, ZLIB_VERSION, static_cast<int>(sizeof(z_stream)));
+        if (rc == Z_OK) {
+            g->state = reinterpret_cast<uint64_t>(h);
+            SyncZStreamFromHost(h, g);
+        } else {
+            g->state = 0;
+            delete h;
+        }
+        c.SetW(0, static_cast<uint32_t>(rc));
+    });
+    fn("inflate", [](CpuContext& c) {
+        auto* g = reinterpret_cast<LinuxZStream*>(c.GetX(0));
+        int flush = static_cast<int>(c.GetW(1));
+        if (!g || !g->state) { c.SetW(0, static_cast<uint32_t>(Z_STREAM_ERROR)); return; }
+        auto* h = reinterpret_cast<z_stream*>(g->state);
+        SyncZStreamToHost(g, h);
+        int rc = ::inflate(h, flush);
+        SyncZStreamFromHost(h, g);
+        c.SetW(0, static_cast<uint32_t>(rc));
+    });
+    fn("inflateReset", [](CpuContext& c) {
+        auto* g = reinterpret_cast<LinuxZStream*>(c.GetX(0));
+        if (!g || !g->state) { c.SetW(0, static_cast<uint32_t>(Z_STREAM_ERROR)); return; }
+        auto* h = reinterpret_cast<z_stream*>(g->state);
+        int rc = ::inflateReset(h);
+        SyncZStreamFromHost(h, g);
+        c.SetW(0, static_cast<uint32_t>(rc));
+    });
+    fn("inflateEnd", [](CpuContext& c) {
+        auto* g = reinterpret_cast<LinuxZStream*>(c.GetX(0));
+        if (!g || !g->state) { c.SetW(0, static_cast<uint32_t>(Z_STREAM_ERROR)); return; }
+        auto* h = reinterpret_cast<z_stream*>(g->state);
+        int rc = ::inflateEnd(h);
+        g->state = 0;
+        delete h;
+        c.SetW(0, static_cast<uint32_t>(rc));
+    });
+    fn("deflateInit_", [](CpuContext& c) {
+        auto* g = reinterpret_cast<LinuxZStream*>(c.GetX(0));
+        int level = static_cast<int>(c.GetW(1));
+        if (!g) { c.SetW(0, static_cast<uint32_t>(Z_STREAM_ERROR)); return; }
+        auto* h = new z_stream{};
+        SyncZStreamToHost(g, h);
+        int rc = ::deflateInit_(h, level, ZLIB_VERSION, static_cast<int>(sizeof(z_stream)));
+        if (rc == Z_OK) {
+            g->state = reinterpret_cast<uint64_t>(h);
+            SyncZStreamFromHost(h, g);
+        } else {
+            g->state = 0;
+            delete h;
+        }
+        c.SetW(0, static_cast<uint32_t>(rc));
+    });
+    fn("deflateInit2_", [](CpuContext& c) {
+        auto* g = reinterpret_cast<LinuxZStream*>(c.GetX(0));
+        int level = static_cast<int>(c.GetW(1));
+        int method = static_cast<int>(c.GetW(2));
+        int window_bits = static_cast<int>(c.GetW(3));
+        int mem_level = static_cast<int>(c.GetW(4));
+        int strategy = static_cast<int>(c.GetW(5));
+        if (!g) { c.SetW(0, static_cast<uint32_t>(Z_STREAM_ERROR)); return; }
+        auto* h = new z_stream{};
+        SyncZStreamToHost(g, h);
+        int rc = ::deflateInit2_(h, level, method, window_bits, mem_level, strategy,
+                                 ZLIB_VERSION, static_cast<int>(sizeof(z_stream)));
+        if (rc == Z_OK) {
+            g->state = reinterpret_cast<uint64_t>(h);
+            SyncZStreamFromHost(h, g);
+        } else {
+            g->state = 0;
+            delete h;
+        }
+        c.SetW(0, static_cast<uint32_t>(rc));
+    });
+    fn("deflate", [](CpuContext& c) {
+        auto* g = reinterpret_cast<LinuxZStream*>(c.GetX(0));
+        int flush = static_cast<int>(c.GetW(1));
+        if (!g || !g->state) { c.SetW(0, static_cast<uint32_t>(Z_STREAM_ERROR)); return; }
+        auto* h = reinterpret_cast<z_stream*>(g->state);
+        SyncZStreamToHost(g, h);
+        int rc = ::deflate(h, flush);
+        SyncZStreamFromHost(h, g);
+        c.SetW(0, static_cast<uint32_t>(rc));
+    });
+    fn("deflateReset", [](CpuContext& c) {
+        auto* g = reinterpret_cast<LinuxZStream*>(c.GetX(0));
+        if (!g || !g->state) { c.SetW(0, static_cast<uint32_t>(Z_STREAM_ERROR)); return; }
+        auto* h = reinterpret_cast<z_stream*>(g->state);
+        int rc = ::deflateReset(h);
+        SyncZStreamFromHost(h, g);
+        c.SetW(0, static_cast<uint32_t>(rc));
+    });
+    fn("deflateEnd", [](CpuContext& c) {
+        auto* g = reinterpret_cast<LinuxZStream*>(c.GetX(0));
+        if (!g || !g->state) { c.SetW(0, static_cast<uint32_t>(Z_STREAM_ERROR)); return; }
+        auto* h = reinterpret_cast<z_stream*>(g->state);
+        int rc = ::deflateEnd(h);
+        g->state = 0;
+        delete h;
+        c.SetW(0, static_cast<uint32_t>(rc));
+    });
+    fn("gzopen", [this](CpuContext& c) {
+        const char* path = reinterpret_cast<const char*>(c.GetX(0));
+        const char* mode = reinterpret_cast<const char*>(c.GetX(1));
+        if (!path || !mode) { c.SetX(0, 0); return; }
+        bool writing = (std::strchr(mode, 'w') != nullptr || std::strchr(mode, 'a') != nullptr);
+        auto resolved = writing ? vfs_.ResolveWrite(path) : vfs_.ResolveRead(path);
+        if (resolved.empty()) { c.SetX(0, 0); return; }
+        gzFile f = ::gzopen_w(resolved.c_str(), mode);
+        c.SetX(0, reinterpret_cast<uint64_t>(f));
+    });
+    fn("gzread", [](CpuContext& c) {
+        gzFile f = reinterpret_cast<gzFile>(c.GetX(0));
+        void* buf = reinterpret_cast<void*>(c.GetX(1));
+        unsigned len = c.GetW(2);
+        c.SetW(0, static_cast<uint32_t>(f ? ::gzread(f, buf, len) : -1));
+    });
+    fn("gzwrite", [](CpuContext& c) {
+        gzFile f = reinterpret_cast<gzFile>(c.GetX(0));
+        const void* buf = reinterpret_cast<const void*>(c.GetX(1));
+        unsigned len = c.GetW(2);
+        c.SetW(0, static_cast<uint32_t>(f ? ::gzwrite(f, buf, len) : 0));
+    });
+    fn("gzgets", [](CpuContext& c) {
+        gzFile f = reinterpret_cast<gzFile>(c.GetX(0));
+        char* buf = reinterpret_cast<char*>(c.GetX(1));
+        int len = static_cast<int>(c.GetW(2));
+        c.SetX(0, reinterpret_cast<uint64_t>(f ? ::gzgets(f, buf, len) : nullptr));
+    });
+    fn("gzclose", [](CpuContext& c) {
+        gzFile f = reinterpret_cast<gzFile>(c.GetX(0));
+        c.SetW(0, static_cast<uint32_t>(f ? ::gzclose(f) : Z_STREAM_ERROR));
     });
 }
 

@@ -1,4 +1,5 @@
 #include "config.h"
+#include "discord_rpc.h"
 
 #include <SDL.h>
 #include <dynarmic/interface/A64/a64.h>
@@ -83,7 +84,27 @@ int main(int, char**) {
     uint64_t res = jit.GetRegister(0);
     assert(res == 42);
 
-    std::printf("test_smoke PASS (SDL %d.%d.%d, zlib %s, Dynarmic 19+23=%llu)\n",
+    // 4. Discord Rich Presence IPC packet framing & JSON escaping
+    DiscordActivity dact;
+    dact.details = "Real Racing 3 PC Port by paithon_xd";
+    dact.state = "Racing on PC";
+    dact.large_image = kDefaultDiscordIconUrl;
+    dact.large_text = "Real Racing 3 PC Port by paithon_xd";
+    dact.button_label = "GitHub Repo";
+    dact.button_url = kGithubRepoUrl;
+    std::string hs = BuildDiscordHandshakeJson("123456789012345678");
+    assert(hs.find("\"v\":1") != std::string::npos);
+    assert(hs.find("123456789012345678") != std::string::npos);
+    std::string body = BuildDiscordSetActivityJson(4242, "n1", 1700000000, dact);
+    assert(body.find("Real Racing 3 PC Port by paithon_xd") != std::string::npos);
+    assert(body.find(kGithubRepoUrl) != std::string::npos);
+    auto frame = EncodeDiscordIpcFrame(1, body);
+    uint32_t fop = 0, flen = 0;
+    std::memcpy(&fop, frame.data(), 4);
+    std::memcpy(&flen, frame.data() + 4, 4);
+    assert(fop == 1 && flen == body.size() && frame.size() == 8 + body.size());
+
+    std::printf("test_smoke PASS (SDL %d.%d.%d, zlib %s, Dynarmic 19+23=%llu, Discord IPC OK)\n",
                 ver.major, ver.minor, ver.patch, zlibVersion(), static_cast<unsigned long long>(res));
     return 0;
 }

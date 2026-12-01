@@ -65,6 +65,9 @@ copy /y "d:\Real Racing 3\port\README_DIST.txt" "%STAGE_DIR%\README.txt" >nul
     echo.
     echo [network]
     echo online_mode=false
+    echo.
+    echo [discord]
+    echo discord_rpc=true
 )
 
 powershell -NoProfile -Command "Compress-Archive -Path '%STAGE_DIR%\*' -DestinationPath '%ZIP_PATH%' -Force"

@@ -11,3 +11,4 @@ userdata/
 *.obj
 *.log
 *.png
+!assets/rr3_icon.png

@@ -47,8 +47,19 @@ std::string ToLowerStr(std::string s) {
 void OpenBrowserUrlIfHttp(const std::string& url) {
     std::string low = ToLowerStr(url);
     if (low.rfind("https://", 0) == 0 || low.rfind("http://", 0) == 0) {
-        std::fprintf(stdout, "[ONLINE] Opening URL in browser: %s\n", url.c_str());
+        std::fprintf(stdout, "[RR3] Opening URL in browser: %s\n", url.c_str());
         ShellExecuteW(nullptr, L"open", Utf8ToWideStr(url).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    }
+}
+
+void OpenIntentUrlIfHttp(FakeJvm& j, uint64_t intent_handle) {
+    if (!intent_handle) return;
+    auto uri_v = j.GetInstanceField(intent_handle, "data_uri");
+    if (uri_v.AsObj()) {
+        auto ustr_v = j.GetInstanceField(uri_v.AsObj(), "uri");
+        if (ustr_v.AsObj()) {
+            OpenBrowserUrlIfHttp(j.GetStringUtf(ustr_v.AsObj()));
+        }
     }
 }
 
@@ -483,6 +494,12 @@ void RegisterOfflineStubs(ElfLoader& loader, FakeJvm& jvm, FiremintRuntime& fire
     {
         JniClassDef d;
         d.name = "android/content/Intent";
+        d.methods["<init>"] = [](FakeJvm& j, uint64_t self, const auto& a) {
+            if (a.size() >= 2 && a[1].AsObj()) {
+                j.SetInstanceField(self, "data_uri", a[1]);
+            }
+            return JniVal::Void();
+        };
         d.methods["setData"] = [](FakeJvm& j, uint64_t self, const auto& a) {
             if (!a.empty()) j.SetInstanceField(self, "data_uri", a[0]);
             return JniVal::Obj(self);
@@ -499,6 +516,10 @@ void RegisterOfflineStubs(ElfLoader& loader, FakeJvm& jvm, FiremintRuntime& fire
         };
         d.methods["getApplicationContext"] = [](FakeJvm&, uint64_t self, const auto&) {
             return JniVal::Obj(self);
+        };
+        d.methods["startActivity"] = [](FakeJvm& j, uint64_t, const auto& a) {
+            if (!a.empty()) OpenIntentUrlIfHttp(j, a[0].AsObj());
+            return JniVal::Void();
         };
         d.methods["getFilesDir"] = [](FakeJvm& j, uint64_t, const auto&) {
             uint64_t f = j.NewObjectInstance("java/io/File");
@@ -561,14 +582,8 @@ void RegisterOfflineStubs(ElfLoader& loader, FakeJvm& jvm, FiremintRuntime& fire
         d.static_methods["stopDownloadService"] = [](FakeJvm&, uint64_t, const auto&) { return JniVal::Void(); };
         d.static_methods["setServiceStarted"] = [](FakeJvm&, uint64_t, const auto&) { return JniVal::Void(); };
         d.static_methods["openSettings"] = [](FakeJvm&, uint64_t, const auto&) { return JniVal::Void(); };
-        d.static_methods["staticStartActivity"] = [online](FakeJvm& j, uint64_t, const auto& a) {
-            if (online && !a.empty()) {
-                auto uri_v = j.GetInstanceField(a[0].AsObj(), "data_uri");
-                if (uri_v.AsObj()) {
-                    auto ustr_v = j.GetInstanceField(uri_v.AsObj(), "uri");
-                    if (ustr_v.AsObj()) OpenBrowserUrlIfHttp(j.GetStringUtf(ustr_v.AsObj()));
-                }
-            }
+        d.static_methods["staticStartActivity"] = [](FakeJvm& j, uint64_t, const auto& a) {
+            if (!a.empty()) OpenIntentUrlIfHttp(j, a[0].AsObj());
             return JniVal::Void();
         };
         d.static_methods["getStaticSystemService"] = [](FakeJvm&, uint64_t, const auto&) { return JniVal::Obj(0); };
@@ -852,16 +867,48 @@ void RegisterOfflineStubs(ElfLoader& loader, FakeJvm& jvm, FiremintRuntime& fire
     {
         JniClassDef d;
         d.name = "com/firemonkeys/cloudcellapi/UserInterfaceManager";
-        d.methods["WebBrowserCreate"] = [](FakeJvm& j, uint64_t, const auto&) {
-            return JniVal::Obj(j.NewObjectInstance("java/lang/Object"));
+        auto wb_create = [](FakeJvm& j, uint64_t, const auto&) {
+            uint64_t h = j.NewObjectInstance("android/webkit/WebView");
+            j.PinHandle(h);
+            return JniVal::Obj(h);
         };
-        d.methods["WebBrowserOpenUrl"] = [online](FakeJvm& j, uint64_t, const auto& a) {
-            if (online && a.size() >= 3) {
-                std::string full = j.GetStringUtf(a[1].AsObj()) + j.GetStringUtf(a[2].AsObj());
+        auto wb_open = [](FakeJvm& j, uint64_t, const auto& a) {
+            if (a.size() >= 3) {
+                std::string base = j.GetStringUtf(a[1].AsObj());
+                std::string path = j.GetStringUtf(a[2].AsObj());
+                std::string full = (!path.empty() &&
+                                    (path.rfind("http://", 0) == 0 || path.rfind("https://", 0) == 0))
+                                       ? path
+                                       : (base + path);
                 OpenBrowserUrlIfHttp(full);
+            } else if (a.size() >= 2) {
+                OpenBrowserUrlIfHttp(j.GetStringUtf(a[1].AsObj()));
+            } else if (a.size() == 1) {
+                OpenBrowserUrlIfHttp(j.GetStringUtf(a[0].AsObj()));
             }
             return JniVal::Void();
         };
+        d.methods["WebBrowserCreate"] = wb_create;
+        d.static_methods["WebBrowserCreate"] = wb_create;
+        d.methods["WebBrowserOpenUrl"] = wb_open;
+        d.static_methods["WebBrowserOpenUrl"] = wb_open;
+        jvm.RegisterJniClass(std::move(d));
+    }
+    jvm.RegisterJniClass(JniClassDef{"android/webkit/WebView"});
+    {
+        JniClassDef d;
+        d.name = "com/ea/nimble/WebView";
+        auto open_any = [](FakeJvm& j, uint64_t, const auto& a) {
+            for (const auto& arg : a) {
+                std::string s = j.GetStringUtf(arg.AsObj());
+                if (!s.empty()) OpenBrowserUrlIfHttp(s);
+            }
+            return JniVal::Void();
+        };
+        d.methods["display"] = open_any;
+        d.static_methods["display"] = open_any;
+        d.methods["show"] = open_any;
+        d.static_methods["show"] = open_any;
         jvm.RegisterJniClass(std::move(d));
     }
 
@@ -902,6 +949,17 @@ void RegisterOfflineStubs(ElfLoader& loader, FakeJvm& jvm, FiremintRuntime& fire
             d.methods["sendHTTPRequest"] = [](FakeJvm&, uint64_t, const auto&) { return JniVal::Void(); };
             d.methods["scheduleEvent"] = [](FakeJvm&, uint64_t, const auto&) { return JniVal::Void(); };
             d.methods["downloadFile"] = [](FakeJvm&, uint64_t, const auto&) { return JniVal::Void(); };
+            auto open_url = [](FakeJvm& j, uint64_t, const auto& a) {
+                for (const auto& arg : a) {
+                    std::string s = j.GetStringUtf(arg.AsObj());
+                    if (!s.empty()) OpenBrowserUrlIfHttp(s);
+                }
+                return JniVal::Void();
+            };
+            d.methods["openURL"] = open_url;
+            d.static_methods["openURL"] = open_url;
+            d.methods["showWebView"] = open_url;
+            d.static_methods["showWebView"] = open_url;
         }
         jvm.RegisterJniClass(std::move(d));
     }

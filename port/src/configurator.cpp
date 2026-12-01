@@ -3,6 +3,7 @@
 #include "dist_tools.h"
 #include "updater.h"
 #include "../assets/rr3_icon.h"
+#include "../assets/teto_assets.h"
 
 #ifndef UNICODE
 #define UNICODE
@@ -16,6 +17,7 @@
 #include <commctrl.h>
 #include <commdlg.h>
 #include <dwmapi.h>
+#include <mmsystem.h>
 #include <objidl.h>
 #include <shlobj.h>
 #include <shellapi.h>
@@ -35,7 +37,7 @@
 
 namespace {
 
-// ---- Graphite Neutral Ramp + Single Brand Accent (unslop tokens) ----
+// ---- Theme Palette Tokens (Flat Solid Colors — No Gradients) ----
 constexpr COLORREF kColSidebar     = RGB(15, 15, 16);    // #0F0F10 deepest rail
 constexpr COLORREF kColBg          = RGB(20, 20, 21);    // #141415 main pane
 constexpr COLORREF kColCard        = RGB(26, 26, 28);    // #1A1A1C grouped surface
@@ -52,9 +54,120 @@ constexpr COLORREF kColText        = RGB(237, 237, 237); // #EDEDED primary
 constexpr COLORREF kColSecondary   = RGB(161, 161, 166); // #A1A1A6 secondary
 constexpr COLORREF kColMuted       = RGB(122, 122, 129); // #7A7A81 muted
 
-// Base 4px-grid window geometry (800 x 560)
+// Alternate flat palette (exact anchor hexes: #ff0045, #06053b, #eda7ba, #d924d5, #3f4750 + flat blush tints)
+constexpr COLORREF kAltCrimson     = RGB(255, 0, 69);    // #ff0045 Teto red accent
+constexpr COLORREF kAltNavy        = RGB(6, 5, 59);      // #06053b crisp ink
+constexpr COLORREF kAltPink        = RGB(237, 167, 186); // #eda7ba signature sakura pink
+constexpr COLORREF kAltMagenta     = RGB(217, 36, 213);  // #d924d5 playful hover/listening accent
+constexpr COLORREF kAltSlate       = RGB(63, 71, 80);    // #3f4750 uniform slate / secondary ink
+constexpr COLORREF kAltBlushBg     = RGB(251, 232, 238); // #FBE8EE airy sakura canvas
+constexpr COLORREF kAltBlushCard   = RGB(255, 248, 250); // #FFF8FA crisp uniform-white cards
+constexpr COLORREF kAltBlushCtrl   = RGB(246, 217, 226); // #F6D9E2 recessed flat controls/inputs
+constexpr COLORREF kAltBlushCtrlHv = RGB(240, 194, 209); // #F0C2D1 control hover step
+
+struct ThemePalette {
+    bool alt = false;
+    COLORREF caption = kColSidebar;
+    COLORREF sidebar = kColSidebar;
+    COLORREF bg = kColBg;
+    COLORREF card = kColCard;
+    COLORREF raised = kColRaised;
+    COLORREF raised_hov = kColRaisedHov;
+    COLORREF raised_press = kColRaisedPress;
+    COLORREF seg_track = RGB(17, 17, 19);
+    COLORREF seg_active = kColSegActive;
+    COLORREF seg_active_fg = kColText;
+    COLORREF nav_active = RGB(30, 30, 34);
+    COLORREF nav_active_fg = kColText;
+    COLORREF nav_hov = RGB(23, 23, 26);
+    COLORREF nav_ind = kColAccent;
+    COLORREF accent = kColAccent;
+    COLORREF accent_hov = kColAccentHov;
+    COLORREF accent_alt = kColAccent;
+    COLORREF primary_bg = RGB(237, 237, 239);
+    COLORREF primary_hov = RGB(252, 252, 253);
+    COLORREF primary_press = RGB(214, 214, 218);
+    COLORREF primary_fg = RGB(17, 17, 19);
+    COLORREF toggle_off = RGB(52, 52, 58);
+    COLORREF toggle_off_hov = RGB(64, 64, 71);
+    COLORREF toggle_on = kColAccent;
+    COLORREF toggle_on_hov = kColAccentHov;
+    COLORREF toggle_knob = RGB(245, 245, 247);
+    COLORREF popup_bg = RGB(30, 30, 34);
+    COLORREF popup_hov = RGB(48, 48, 54);
+    COLORREF popup_fg = kColText;
+    COLORREF text = kColText;           // text on page bg / sidebar
+    COLORREF secondary = kColSecondary; // secondary text on page bg / sidebar
+    COLORREF muted = kColMuted;         // muted text on page bg / sidebar
+    COLORREF card_text = kColText;      // primary text inside grouped cards
+    COLORREF card_sub = kColMuted;      // subtitle text inside grouped cards
+    COLORREF ctrl_text = kColText;      // text inside buttons / dropdowns / inputs
+    COLORREF border_col = RGB(255, 255, 255);
+    COLORREF card_border_col = RGB(255, 255, 255);
+    COLORREF divider_col = RGB(255, 255, 255);
+    BYTE border_alpha = 22;
+    BYTE card_border_alpha = 20;
+    BYTE divider_alpha = 18;
+    BYTE border_hov_alpha = 40;
+
+    static ThemePalette Make(bool use_alt) {
+        ThemePalette p;
+        if (!use_alt) return p;
+        // Flat Kasane Teto pink & red theme (60-30-10 flat hierarchy, NO gradients):
+        // #eda7ba sakura pink sidebar & titlebar, #FBE8EE soft blush canvas, #FFF8FA crisp uniform cards,
+        // #ff0045 Teto red focal accents (active tab, active segment, ON toggles, Play),
+        // #06053b deep navy ink, #3f4750 muted slate, #d924d5 magenta interactive hover/listening pop.
+        p.alt = true;
+        p.caption = kAltPink;
+        p.sidebar = kAltPink;
+        p.bg = kAltBlushBg;
+        p.card = kAltBlushCard;
+        p.raised = kAltBlushCtrl;
+        p.raised_hov = kAltBlushCtrlHv;
+        p.raised_press = kAltPink;
+        p.seg_track = kAltBlushCtrl;
+        p.seg_active = kAltCrimson;
+        p.seg_active_fg = RGB(255, 255, 255);
+        p.nav_active = kAltCrimson;
+        p.nav_active_fg = RGB(255, 255, 255);
+        p.nav_hov = kAltBlushCard;
+        p.nav_ind = RGB(255, 255, 255);
+        p.accent = kAltCrimson;
+        p.accent_hov = kAltMagenta;
+        p.accent_alt = kAltMagenta;
+        p.primary_bg = kAltCrimson;
+        p.primary_hov = kAltMagenta;
+        p.primary_press = kAltNavy;
+        p.primary_fg = RGB(255, 255, 255);
+        p.toggle_off = kAltSlate;
+        p.toggle_off_hov = kAltNavy;
+        p.toggle_on = kAltCrimson;
+        p.toggle_on_hov = kAltMagenta;
+        p.toggle_knob = RGB(255, 255, 255);
+        p.popup_bg = kAltBlushCard;
+        p.popup_hov = kAltCrimson;
+        p.popup_fg = kAltNavy;
+        p.text = kAltNavy;
+        p.secondary = kAltSlate;
+        p.muted = kAltSlate;
+        p.card_text = kAltNavy;
+        p.card_sub = kAltSlate;
+        p.ctrl_text = kAltNavy;
+        p.border_col = kAltPink;
+        p.card_border_col = kAltPink;
+        p.divider_col = kAltCrimson;
+        p.border_alpha = 200;
+        p.card_border_alpha = 215;
+        p.divider_alpha = 115;
+        p.border_hov_alpha = 255;
+        return p;
+    }
+};
+
+// Base 4px-grid window geometry (800 x 560 default, 800 x 608 when alternate bottom-left art is active)
 constexpr int kBaseW     = 800;
 constexpr int kBaseH     = 560;
+constexpr int kAltBaseH  = 608;
 constexpr int kSidebarW  = 216;
 constexpr int kContentX  = kSidebarW + 28; // 244
 constexpr int kContentW  = kBaseW - kSidebarW - 56; // 528
@@ -149,6 +262,7 @@ enum class HitKind {
     ToggleMenuFps,
     ToggleVerbose,
     ToggleOnlineMode,
+    ToggleDiscordRpc,
     KeyBind,
     BtnResetKeys,
     BtnBrowseApk,
@@ -163,6 +277,8 @@ enum class HitKind {
     BtnPlay,
     BtnSave,
     BtnReset,
+    PearToggle,
+    TetoMascot,
 };
 
 constexpr UINT WM_APP_UPDATE_CHECK_DONE = WM_APP + 10;
@@ -252,8 +368,66 @@ void DrawRoundRect(Gdiplus::Graphics& g, float x, float y, float w, float h, flo
     g.DrawPath(&pen, &p);
 }
 
+std::unique_ptr<Gdiplus::Bitmap> LoadPngBitmapFromMemory(const unsigned char* data, size_t len) {
+    if (!data || len == 0) return nullptr;
+    HGLOBAL hmem = GlobalAlloc(GMEM_MOVEABLE, len);
+    if (!hmem) return nullptr;
+    void* dst = GlobalLock(hmem);
+    if (!dst) {
+        GlobalFree(hmem);
+        return nullptr;
+    }
+    std::memcpy(dst, data, len);
+    GlobalUnlock(hmem);
+
+    IStream* stm = nullptr;
+    if (FAILED(CreateStreamOnHGlobal(hmem, TRUE, &stm)) || !stm) {
+        GlobalFree(hmem);
+        return nullptr;
+    }
+    std::unique_ptr<Gdiplus::Bitmap> decoded(Gdiplus::Bitmap::FromStream(stm));
+    if (!decoded || decoded->GetLastStatus() != Gdiplus::Ok) {
+        stm->Release();
+        return nullptr;
+    }
+    // Clone into a self-contained 32bpp ARGB bitmap so we can release the backing IStream immediately.
+    const UINT w = decoded->GetWidth();
+    const UINT h = decoded->GetHeight();
+    auto standalone = std::make_unique<Gdiplus::Bitmap>(w, h, PixelFormat32bppARGB);
+    {
+        Gdiplus::Graphics g(standalone.get());
+        g.SetCompositingMode(Gdiplus::CompositingModeSourceCopy);
+        g.DrawImage(decoded.get(), 0, 0, static_cast<INT>(w), static_cast<INT>(h));
+    }
+    decoded.reset();
+    stm->Release();
+    return standalone;
+}
+
+void DrawBitmapWithOpacity(Gdiplus::Graphics& g, Gdiplus::Bitmap* bmp,
+                           float x, float y, float w, float h, float alpha) {
+    if (!bmp) return;
+    Gdiplus::ImageAttributes attrs;
+    Gdiplus::ColorMatrix cm = {{
+        {1.0f, 0.0f, 0.0f, 0.0f, 0.0f},
+        {0.0f, 1.0f, 0.0f, 0.0f, 0.0f},
+        {0.0f, 0.0f, 1.0f, 0.0f, 0.0f},
+        {0.0f, 0.0f, 0.0f, std::clamp(alpha, 0.0f, 1.0f), 0.0f},
+        {0.0f, 0.0f, 0.0f, 0.0f, 1.0f}
+    }};
+    attrs.SetColorMatrix(&cm, Gdiplus::ColorMatrixFlagsDefault, Gdiplus::ColorAdjustTypeBitmap);
+    g.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
+    g.DrawImage(bmp,
+                Gdiplus::RectF(x, y, w, h),
+                0.0f, 0.0f,
+                static_cast<float>(bmp->GetWidth()),
+                static_cast<float>(bmp->GetHeight()),
+                Gdiplus::UnitPixel, &attrs);
+}
+
 // Consistent 16px, 1.5px-stroke vector line icons for sidebar nav
-void DrawNavIcon(Gdiplus::Graphics& g, int tab, float cx, float cy, float scale, const Gdiplus::Color& col) {
+void DrawNavIcon(Gdiplus::Graphics& g, int tab, float cx, float cy, float scale,
+                 const Gdiplus::Color& col, COLORREF bg_fill) {
     Gdiplus::Pen pen(col, 1.5f * scale);
     pen.SetLineJoin(Gdiplus::LineJoinRound);
     pen.SetStartCap(Gdiplus::LineCapRound);
@@ -270,7 +444,7 @@ void DrawNavIcon(Gdiplus::Graphics& g, int tab, float cx, float cy, float scale,
         g.DrawLine(&pen, cx - 6.5f * s, cy - 4.0f * s, cx + 6.5f * s, cy - 4.0f * s);
         g.DrawLine(&pen, cx - 6.5f * s, cy,            cx + 6.5f * s, cy);
         g.DrawLine(&pen, cx - 6.5f * s, cy + 4.0f * s, cx + 6.5f * s, cy + 4.0f * s);
-        Gdiplus::SolidBrush br(ToGdip(kColSidebar));
+        Gdiplus::SolidBrush br(ToGdip(bg_fill));
         g.FillEllipse(&br,  cx + 1.0f * s, cy - 6.0f * s, 4.0f * s, 4.0f * s);
         g.DrawEllipse(&pen, cx + 1.0f * s, cy - 6.0f * s, 4.0f * s, 4.0f * s);
         g.FillEllipse(&br,  cx - 4.5f * s, cy - 2.0f * s, 4.0f * s, 4.0f * s);
@@ -477,6 +651,7 @@ struct PopupState {
     int hovered = -1;
     int chosen = -1;
     UINT dpi = 96;
+    ThemePalette pal;
     bool done = false;
     HWND hwnd = nullptr;
 
@@ -512,9 +687,9 @@ struct PopupState {
                 g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
                 g.SetTextRenderingHint(Gdiplus::TextRenderingHintClearTypeGridFit);
 
-                Gdiplus::SolidBrush br_bg(ToGdip(RGB(30, 30, 34)));
+                Gdiplus::SolidBrush br_bg(ToGdip(st->pal.popup_bg));
                 g.FillRectangle(&br_bg, 0, 0, cw, ch);
-                Gdiplus::Pen pen_bd(Gdiplus::Color(36, 255, 255, 255), 1.0f);
+                Gdiplus::Pen pen_bd(ToGdip(st->pal.border_col, st->pal.alt ? 150 : 36), 1.0f);
                 g.DrawRectangle(&pen_bd, 0.5f, 0.5f, static_cast<float>(cw) - 1.0f, static_cast<float>(ch) - 1.0f);
 
                 Gdiplus::FontFamily ff(L"Segoe UI");
@@ -528,13 +703,14 @@ struct PopupState {
                 for (int i = 0; i < static_cast<int>(st->items.size()); ++i) {
                     int y = pad + i * row_h;
                     if (i == st->hovered) {
-                        Gdiplus::SolidBrush br_h(ToGdip(RGB(48, 48, 54)));
+                        Gdiplus::SolidBrush br_h(ToGdip(st->pal.popup_hov));
                         FillRoundRect(g, static_cast<float>(pad), static_cast<float>(y),
                                       static_cast<float>(cw - pad * 2), static_cast<float>(row_h),
                                       st->Sf(6.0f), br_h);
                     }
                     if (i == st->selected) {
-                        Gdiplus::Pen ck(ToGdip(kColAccent), 1.7f * st->dpi / 96.0f);
+                        COLORREF ck_col = (st->pal.alt && i == st->hovered) ? RGB(255, 255, 255) : st->pal.accent;
+                        Gdiplus::Pen ck(ToGdip(ck_col), 1.7f * st->dpi / 96.0f);
                         ck.SetStartCap(Gdiplus::LineCapRound);
                         ck.SetEndCap(Gdiplus::LineCapRound);
                         ck.SetLineJoin(Gdiplus::LineJoinRound);
@@ -544,7 +720,10 @@ struct PopupState {
                         g.DrawLine(&ck, x0, y0, x0 + 3.0f * sc, y0 + 3.0f * sc);
                         g.DrawLine(&ck, x0 + 3.0f * sc, y0 + 3.0f * sc, x0 + 8.5f * sc, y0 - 3.5f * sc);
                     }
-                    Gdiplus::SolidBrush br_t(ToGdip(i == st->selected ? kColText : kColSecondary));
+                    COLORREF row_fg = (st->pal.alt && i == st->hovered)
+                                          ? RGB(255, 255, 255)
+                                          : (i == st->selected ? st->pal.popup_fg : st->pal.secondary);
+                    Gdiplus::SolidBrush br_t(ToGdip(row_fg));
                     Gdiplus::RectF tr(static_cast<float>(pad + st->S(26)), static_cast<float>(y),
                                       static_cast<float>(cw - pad * 2 - st->S(32)), static_cast<float>(row_h));
                     g.DrawString(st->items[i].c_str(), -1, &font, tr, &sf, &br_t);
@@ -608,7 +787,8 @@ struct PopupState {
 };
 
 int ShowCustomDropdown(HWND owner, HINSTANCE hinst, UINT dpi, RECT anchor_client,
-                       const std::vector<std::wstring>& items, int current_idx) {
+                       const std::vector<std::wstring>& items, int current_idx,
+                       const ThemePalette& pal) {
     static bool registered = false;
     if (!registered) {
         WNDCLASSEXW wc{};
@@ -627,6 +807,7 @@ int ShowCustomDropdown(HWND owner, HINSTANCE hinst, UINT dpi, RECT anchor_client
     st.selected = current_idx;
     st.hovered = current_idx;
     st.dpi = dpi;
+    st.pal = pal;
 
     POINT pt{anchor_client.left, anchor_client.bottom + st.S(4)};
     ClientToScreen(owner, &pt);
@@ -1145,6 +1326,10 @@ public:
     COLORREF status_toast_col = kColSecondary;
     bool dirty = false;
 
+    ThemePalette pal;
+    std::unique_ptr<Gdiplus::Bitmap> bmp_teto_full;
+    std::unique_ptr<Gdiplus::Bitmap> bmp_teto_pear;
+
     // Smooth interruptible springs (zero idle CPU; timer stops when settled)
     SpringState sp_nav_y;
     SpringState sp_winmode;
@@ -1153,8 +1338,10 @@ public:
     SpringState sp_menu_fps;
     SpringState sp_verbose;
     SpringState sp_online_mode;
+    SpringState sp_discord_rpc;
     SpringState sp_auto_update;
     SpringState sp_press;
+    SpringState sp_mascot_bounce;
     bool anim_timer_on = false;
     LARGE_INTEGER qpc_freq{};
     LARGE_INTEGER qpc_last{};
@@ -1188,6 +1375,40 @@ public:
 
     int S(int px) const { return MulDiv(px, static_cast<int>(dpi), 96); }
     float Sf(float px) const { return px * static_cast<float>(dpi) / 96.0f; }
+    bool IsAltTheme() const { return pal.alt; }
+    int BaseHeight() const { return IsAltTheme() ? kAltBaseH : kBaseH; }
+
+    void ApplyThemeChrome(bool resize_window) {
+        pal = ThemePalette::Make(cfg.ui_theme == "teto");
+        if (h_br_input) {
+            DeleteObject(h_br_input);
+            h_br_input = nullptr;
+        }
+        h_br_input = CreateSolidBrush(pal.raised);
+        if (hwnd) {
+            BOOL dark = pal.alt ? FALSE : TRUE;
+            DwmSetWindowAttribute(hwnd, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, &dark, sizeof(dark));
+            COLORREF caption_col = pal.caption;
+            DwmSetWindowAttribute(hwnd, 35 /* DWMWA_CAPTION_COLOR */, &caption_col, sizeof(caption_col));
+            COLORREF caption_txt = pal.alt ? kAltNavy : kColText;
+            DwmSetWindowAttribute(hwnd, 36 /* DWMWA_TEXT_COLOR */, &caption_txt, sizeof(caption_txt));
+            if (resize_window) {
+                DWORD style = static_cast<DWORD>(GetWindowLongPtrW(hwnd, GWL_STYLE));
+                RECT rc{0, 0, S(kBaseW), S(BaseHeight())};
+                AdjustWindowRectEx(&rc, style, FALSE, 0);
+                int nw = rc.right - rc.left;
+                int nh = rc.bottom - rc.top;
+                RECT cur{};
+                GetWindowRect(hwnd, &cur);
+                RECT work{};
+                SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
+                int nx = std::clamp<int>(cur.left, work.left, std::max<int>(work.left, work.right - nw));
+                int ny = std::clamp<int>(cur.top, work.top, std::max<int>(work.top, work.bottom - nh));
+                SetWindowPos(hwnd, nullptr, nx, ny, nw, nh, SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+            RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
+        }
+    }
 
     void StartAnimTimer() {
         if (reduced_motion) {
@@ -1210,8 +1431,10 @@ public:
         sp_menu_fps.Snap(cfg.unlock_menu_fps ? 1.0f : 0.0f);
         sp_verbose.Snap(cfg.verbose_logs ? 1.0f : 0.0f);
         sp_online_mode.Snap(cfg.online_mode ? 1.0f : 0.0f);
+        sp_discord_rpc.Snap(cfg.discord_rpc ? 1.0f : 0.0f);
         sp_auto_update.Snap(cfg.auto_install_updates ? 1.0f : 0.0f);
         sp_press.Snap(1.0f);
+        sp_mascot_bounce.Snap(1.0f);
     }
 
     void StepAnimations() {
@@ -1229,8 +1452,10 @@ public:
         moving |= sp_menu_fps.Step(dt, 0.18f);
         moving |= sp_verbose.Step(dt, 0.18f);
         moving |= sp_online_mode.Step(dt, 0.18f);
+        moving |= sp_discord_rpc.Step(dt, 0.18f);
         moving |= sp_auto_update.Step(dt, 0.18f);
         moving |= sp_press.Step(dt, 0.14f);
+        moving |= sp_mascot_bounce.Step(dt, 0.18f);
 
         InvalidateRect(hwnd, nullptr, FALSE);
         if (!moving && anim_timer_on) {
@@ -1303,7 +1528,9 @@ public:
         wcscpy_s(mf.lfFaceName, L"Consolas");
         h_mono_font = CreateFontIndirectW(&mf);
 
-        h_br_input = CreateSolidBrush(kColRaised);
+        bmp_teto_full = LoadPngBitmapFromMemory(kTetoFullPng, sizeof(kTetoFullPng));
+        bmp_teto_pear = LoadPngBitmapFromMemory(kTetoPearPng, sizeof(kTetoPearPng));
+        ApplyThemeChrome(false);
 
         auto mk_edit = [&](int id, int x, int y, int w, int h, HFONT fnt, DWORD extra = 0) {
             HWND e = CreateWindowExW(0, WC_EDITW, L"",
@@ -1443,8 +1670,8 @@ public:
     bool IsPressed(HitKind k, int idx = 0) const { return pressed_kind == k && pressed_index == idx; }
 
     void DrawInputShell(Gdiplus::Graphics& g, int x, int y, int w, int h, bool focused = false) {
-        Gdiplus::SolidBrush br(ToGdip(kColRaised));
-        Gdiplus::Pen bd(focused ? ToGdip(kColAccent, 200) : Gdiplus::Color(24, 255, 255, 255), 1.0f);
+        Gdiplus::SolidBrush br(ToGdip(pal.raised));
+        Gdiplus::Pen bd(focused ? ToGdip(pal.accent, 230) : ToGdip(pal.border_col, pal.alt ? 195 : 24), 1.0f);
         FillRoundRect(g, Sf(static_cast<float>(x)), Sf(static_cast<float>(y)),
                       Sf(static_cast<float>(w)), Sf(static_cast<float>(h)), Sf(8.0f), br);
         DrawRoundRect(g, Sf(static_cast<float>(x)), Sf(static_cast<float>(y)),
@@ -1473,21 +1700,24 @@ public:
             g.TranslateTransform(-cx, -cy);
         }
 
-        COLORREF bg = primary ? (prs ? RGB(214, 214, 218) : (hov ? RGB(252, 252, 253) : RGB(237, 237, 239)))
-                              : (highlight_amber ? RGB(54, 40, 18)
-                                                 : (prs ? kColRaisedPress : (hov ? kColRaisedHov : kColRaised)));
-        COLORREF fg = primary ? RGB(17, 17, 19) : (highlight_amber ? RGB(248, 215, 134) : kColText);
+        COLORREF bg = primary ? (prs ? pal.primary_press : (hov ? pal.primary_hov : pal.primary_bg))
+                              : (highlight_amber ? (pal.alt ? kAltMagenta : RGB(54, 40, 18))
+                                                 : (prs ? pal.raised_press : (hov ? pal.raised_hov : pal.raised)));
+        COLORREF fg = primary ? pal.primary_fg : (highlight_amber ? (pal.alt ? RGB(255, 255, 255) : RGB(248, 215, 134)) : pal.ctrl_text);
 
         Gdiplus::SolidBrush br_bg(ToGdip(bg));
         FillRoundRect(g, fx, fy, fw, fh, Sf(8.0f), br_bg);
 
         if (!primary) {
-            Gdiplus::Pen bd(highlight_amber ? ToGdip(kColAmber, 180)
-                                            : Gdiplus::Color(hov ? 36 : 22, 255, 255, 255), 1.0f);
+            Gdiplus::Pen bd(highlight_amber ? ToGdip(pal.alt ? kAltPink : kColAmber, 200)
+                                            : (pal.alt && hov ? ToGdip(kAltMagenta, 220)
+                                                              : ToGdip(pal.border_col, hov ? pal.border_hov_alpha : pal.border_alpha)),
+                            1.0f);
             DrawRoundRect(g, fx, fy, fw, fh, Sf(8.0f), bd);
-            // Subtle top inner light rim for tactile depth (unslop dark button token)
-            Gdiplus::Pen rim(Gdiplus::Color(24, 255, 255, 255), 1.0f);
-            g.DrawLine(&rim, fx + Sf(8.0f), fy + 1.0f, fx + fw - Sf(8.0f), fy + 1.0f);
+            if (!pal.alt) {
+                Gdiplus::Pen rim(Gdiplus::Color(24, 255, 255, 255), 1.0f);
+                g.DrawLine(&rim, fx + Sf(8.0f), fy + 1.0f, fx + fw - Sf(8.0f), fy + 1.0f);
+            }
         }
 
         Gdiplus::SolidBrush br_txt(ToGdip(fg));
@@ -1511,23 +1741,28 @@ public:
         float fw = Sf(static_cast<float>(w));
         float fh = Sf(static_cast<float>(h));
 
-        // Subtle keycap bottom edge (2px lip)
         if (!prs) {
-            Gdiplus::SolidBrush lip(Gdiplus::Color(255, 11, 11, 13));
+            Gdiplus::SolidBrush lip(pal.alt ? ToGdip(kAltPink) : Gdiplus::Color(255, 11, 11, 13));
             FillRoundRect(g, fx, fy + Sf(1.5f), fw, fh, Sf(6.0f), lip);
         }
 
-        COLORREF bg = listening ? RGB(52, 38, 17) : (hov ? kColRaisedHov : kColRaised);
+        COLORREF bg = listening ? (pal.alt ? kAltMagenta : RGB(52, 38, 17))
+                                : (hov ? pal.raised_hov : pal.raised);
         Gdiplus::SolidBrush br(ToGdip(bg));
         FillRoundRect(g, fx, fy, fw, fh, Sf(6.0f), br);
 
-        Gdiplus::Pen bd(listening ? ToGdip(kColAmber, 190) : Gdiplus::Color(hov ? 44 : 28, 255, 255, 255), 1.0f);
+        Gdiplus::Pen bd(listening ? ToGdip(pal.alt ? kAltPink : kColAmber, 210)
+                                  : (pal.alt && hov ? ToGdip(kAltMagenta, 220)
+                                                    : ToGdip(pal.border_col, hov ? pal.border_hov_alpha : pal.border_alpha)),
+                        1.0f);
         DrawRoundRect(g, fx, fy, fw, fh, Sf(6.0f), bd);
 
-        Gdiplus::Pen top(Gdiplus::Color(28, 255, 255, 255), 1.0f);
-        g.DrawLine(&top, fx + Sf(6.0f), fy + 1.0f, fx + fw - Sf(6.0f), fy + 1.0f);
+        if (!pal.alt) {
+            Gdiplus::Pen top(Gdiplus::Color(28, 255, 255, 255), 1.0f);
+            g.DrawLine(&top, fx + Sf(6.0f), fy + 1.0f, fx + fw - Sf(6.0f), fy + 1.0f);
+        }
 
-        Gdiplus::SolidBrush br_t(ToGdip(listening ? RGB(248, 215, 134) : kColText));
+        Gdiplus::SolidBrush br_t(ToGdip(listening ? (pal.alt ? RGB(255, 255, 255) : RGB(248, 215, 134)) : pal.ctrl_text));
         Gdiplus::StringFormat sf;
         sf.SetAlignment(Gdiplus::StringAlignmentCenter);
         sf.SetLineAlignment(Gdiplus::StringAlignmentCenter);
@@ -1545,12 +1780,14 @@ public:
         float fw = Sf(static_cast<float>(w));
         float fh = Sf(static_cast<float>(h));
 
-        Gdiplus::SolidBrush br(ToGdip(prs ? kColRaisedPress : (hov ? kColRaisedHov : kColRaised)));
-        Gdiplus::Pen bd(Gdiplus::Color(hov ? 38 : 22, 255, 255, 255), 1.0f);
+        Gdiplus::SolidBrush br(ToGdip(prs ? pal.raised_press : (hov ? pal.raised_hov : pal.raised)));
+        Gdiplus::Pen bd(pal.alt && hov ? ToGdip(kAltMagenta, 220)
+                                       : ToGdip(pal.border_col, hov ? pal.border_hov_alpha : pal.border_alpha),
+                        1.0f);
         FillRoundRect(g, fx, fy, fw, fh, Sf(8.0f), br);
         DrawRoundRect(g, fx, fy, fw, fh, Sf(8.0f), bd);
 
-        Gdiplus::SolidBrush br_t(ToGdip(kColText));
+        Gdiplus::SolidBrush br_t(ToGdip(pal.ctrl_text));
         Gdiplus::StringFormat sf;
         sf.SetAlignment(Gdiplus::StringAlignmentNear);
         sf.SetLineAlignment(Gdiplus::StringAlignmentCenter);
@@ -1560,7 +1797,7 @@ public:
         float cx = fx + fw - Sf(16.0f);
         float cy = fy + fh * 0.5f;
         float sc = static_cast<float>(dpi) / 96.0f;
-        Gdiplus::Pen ch(ToGdip(kColMuted), 1.5f * sc);
+        Gdiplus::Pen ch(ToGdip(pal.alt ? kAltCrimson : pal.muted), 1.5f * sc);
         ch.SetStartCap(Gdiplus::LineCapRound);
         ch.SetEndCap(Gdiplus::LineCapRound);
         ch.SetLineJoin(Gdiplus::LineJoinRound);
@@ -1577,8 +1814,8 @@ public:
         float fw = Sf(static_cast<float>(w));
         float fh = Sf(static_cast<float>(h));
 
-        Gdiplus::SolidBrush track(ToGdip(RGB(17, 17, 19)));
-        Gdiplus::Pen bd(Gdiplus::Color(20, 255, 255, 255), 1.0f);
+        Gdiplus::SolidBrush track(ToGdip(pal.seg_track));
+        Gdiplus::Pen bd(ToGdip(pal.border_col, pal.alt ? 195 : 20), 1.0f);
         FillRoundRect(g, fx, fy, fw, fh, Sf(8.0f), track);
         DrawRoundRect(g, fx, fy, fw, fh, Sf(8.0f), bd);
 
@@ -1586,14 +1823,16 @@ public:
         float pad = Sf(3.0f);
         float seg_w = (fw - pad * 2.0f) / static_cast<float>(n);
 
-        // Spring-sliding elevated graphite pill (nested radius 8 - 3 = 5)
+        // Spring-sliding solid active pill (nested radius 8 - 3 = 5)
         float pill_x = fx + pad + animated_pos * seg_w;
-        Gdiplus::SolidBrush pill_bg(ToGdip(kColSegActive));
-        Gdiplus::Pen pill_bd(Gdiplus::Color(30, 255, 255, 255), 1.0f);
+        Gdiplus::SolidBrush pill_bg(ToGdip(pal.seg_active));
         FillRoundRect(g, pill_x, fy + pad, seg_w, fh - pad * 2.0f, Sf(5.5f), pill_bg);
-        DrawRoundRect(g, pill_x, fy + pad, seg_w, fh - pad * 2.0f, Sf(5.5f), pill_bd);
-        Gdiplus::Pen top_hl(Gdiplus::Color(30, 255, 255, 255), 1.0f);
-        g.DrawLine(&top_hl, pill_x + Sf(5.0f), fy + pad + 1.0f, pill_x + seg_w - Sf(5.0f), fy + pad + 1.0f);
+        if (!pal.alt) {
+            Gdiplus::Pen pill_bd(Gdiplus::Color(30, 255, 255, 255), 1.0f);
+            DrawRoundRect(g, pill_x, fy + pad, seg_w, fh - pad * 2.0f, Sf(5.5f), pill_bd);
+            Gdiplus::Pen top_hl(Gdiplus::Color(30, 255, 255, 255), 1.0f);
+            g.DrawLine(&top_hl, pill_x + Sf(5.0f), fy + pad + 1.0f, pill_x + seg_w - Sf(5.0f), fy + pad + 1.0f);
+        }
 
         Gdiplus::StringFormat sf;
         sf.SetAlignment(Gdiplus::StringAlignmentCenter);
@@ -1606,7 +1845,7 @@ public:
 
             bool sel = (i == selected);
             bool hov = IsHovered(kind, i);
-            Gdiplus::SolidBrush txt(ToGdip(sel ? kColText : (hov ? RGB(208, 208, 214) : kColMuted)));
+            Gdiplus::SolidBrush txt(ToGdip(sel ? pal.seg_active_fg : (hov ? pal.ctrl_text : (pal.alt ? kAltSlate : pal.muted))));
             Gdiplus::RectF r(fx + pad + i * seg_w, fy, seg_w, fh);
             g.DrawString(labels[i], -1, &font, r, &sf, &txt);
         }
@@ -1623,15 +1862,19 @@ public:
         float fh = Sf(static_cast<float>(h));
 
         bool hov = IsHovered(kind, 0);
-        COLORREF off_col = hov ? RGB(64, 64, 71) : RGB(52, 52, 58);
-        COLORREF on_col  = hov ? kColAccentHov : kColAccent;
+        COLORREF off_col = hov ? pal.toggle_off_hov : pal.toggle_off;
+        COLORREF on_col  = hov ? pal.toggle_on_hov : pal.toggle_on;
         Gdiplus::SolidBrush track(BlendColor(off_col, on_col, t));
         FillRoundRect(g, fx, fy, fw, fh, fh * 0.5f, track);
+        if (pal.alt) {
+            Gdiplus::Pen bd(ToGdip(t > 0.5f ? kAltCrimson : kAltNavy, 140), 1.0f);
+            DrawRoundRect(g, fx, fy, fw, fh, fh * 0.5f, bd);
+        }
 
         float pad = Sf(3.0f);
         float d = fh - pad * 2.0f;
         float kx = fx + pad + (fw - pad * 2.0f - d) * std::clamp(t, 0.0f, 1.0f);
-        Gdiplus::SolidBrush knob(Gdiplus::Color(255, 245, 245, 247));
+        Gdiplus::SolidBrush knob(ToGdip(pal.toggle_knob));
         g.FillEllipse(&knob, kx, fy + pad, d, d);
     }
 
@@ -1642,12 +1885,12 @@ public:
         float fw = Sf(static_cast<float>(w));
         float fh = Sf(static_cast<float>(h));
 
-        Gdiplus::SolidBrush bg(ToGdip(kColCard));
-        Gdiplus::Pen bd(Gdiplus::Color(20, 255, 255, 255), 1.0f);
+        Gdiplus::SolidBrush bg(ToGdip(pal.card));
+        Gdiplus::Pen bd(ToGdip(pal.card_border_col, pal.card_border_alpha), 1.0f);
         FillRoundRect(g, fx, fy, fw, fh, Sf(12.0f), bg);
         DrawRoundRect(g, fx, fy, fw, fh, Sf(12.0f), bd);
 
-        Gdiplus::Pen div(Gdiplus::Color(15, 255, 255, 255), 1.0f);
+        Gdiplus::Pen div(ToGdip(pal.alt ? kAltPink : pal.border_col, pal.alt ? 135 : 15), 1.0f);
         for (int dy : divider_ys) {
             float y_line = Sf(static_cast<float>(dy));
             g.DrawLine(&div, fx + Sf(16.0f), y_line, fx + fw - Sf(16.0f), y_line);
@@ -1659,11 +1902,11 @@ public:
         float fy = Sf(static_cast<float>(y));
         float fw = Sf(static_cast<float>(w));
         float fh = Sf(22.0f);
-        Gdiplus::SolidBrush bg(ToGdip(kColRaised));
-        Gdiplus::Pen bd(Gdiplus::Color(28, 255, 255, 255), 1.0f);
+        Gdiplus::SolidBrush bg(ToGdip(pal.alt ? kAltBlushCard : pal.raised));
+        Gdiplus::Pen bd(ToGdip(pal.alt ? kAltCrimson : pal.border_col, pal.alt ? 190 : 28), 1.0f);
         FillRoundRect(g, fx, fy, fw, fh, Sf(5.0f), bg);
         DrawRoundRect(g, fx, fy, fw, fh, Sf(5.0f), bd);
-        Gdiplus::SolidBrush txt(ToGdip(kColSecondary));
+        Gdiplus::SolidBrush txt(ToGdip(pal.alt ? kAltCrimson : pal.secondary));
         Gdiplus::StringFormat sf;
         sf.SetAlignment(Gdiplus::StringAlignmentCenter);
         sf.SetLineAlignment(Gdiplus::StringAlignmentCenter);
@@ -1699,9 +1942,11 @@ public:
         Gdiplus::Font f_mono(&ff_mono, Sf(12.0f), Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
         Gdiplus::Font f_mono_semi(&ff_mono, Sf(12.5f), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
 
-        Gdiplus::SolidBrush br_text(ToGdip(kColText));
-        Gdiplus::SolidBrush br_sec(ToGdip(kColSecondary));
-        Gdiplus::SolidBrush br_mut(ToGdip(kColMuted));
+        Gdiplus::SolidBrush br_text(ToGdip(pal.text));
+        Gdiplus::SolidBrush br_sec(ToGdip(pal.secondary));
+        Gdiplus::SolidBrush br_mut(ToGdip(pal.muted));
+        Gdiplus::SolidBrush br_card_txt(ToGdip(pal.card_text));
+        Gdiplus::SolidBrush br_card_sub(ToGdip(pal.card_sub));
         Gdiplus::StringFormat sf_left;
         sf_left.SetAlignment(Gdiplus::StringAlignmentNear);
         sf_left.SetLineAlignment(Gdiplus::StringAlignmentCenter);
@@ -1718,12 +1963,12 @@ public:
         };
 
         // ---- Main Background & Left Rail ----
-        Gdiplus::SolidBrush br_bg(ToGdip(kColBg));
+        Gdiplus::SolidBrush br_bg(ToGdip(pal.bg));
         g.FillRectangle(&br_bg, 0, 0, cw, ch);
 
-        Gdiplus::SolidBrush br_rail(ToGdip(kColSidebar));
+        Gdiplus::SolidBrush br_rail(ToGdip(pal.sidebar));
         g.FillRectangle(&br_rail, 0.0f, 0.0f, Sf(static_cast<float>(kSidebarW)), static_cast<float>(ch));
-        Gdiplus::Pen rail_div(Gdiplus::Color(18, 255, 255, 255), 1.0f);
+        Gdiplus::Pen rail_div(ToGdip(pal.divider_col, pal.divider_alpha), pal.alt ? 2.0f : 1.0f);
         g.DrawLine(&rail_div, Sf(static_cast<float>(kSidebarW)), 0.0f,
                    Sf(static_cast<float>(kSidebarW)), static_cast<float>(ch));
 
@@ -1737,21 +1982,23 @@ public:
 
         // ---- Sidebar Navigation (4 clean 36px rows, 4px gap) ----
         const wchar_t* nav_labels[] = {L"Display", L"Graphics", L"Controls", L"Files & saves"};
-        const int nav_top = 88;
+        const int nav_top = 84;
         const int nav_h = 36;
         const int nav_step = 40;
 
         // Animated active row pill
         {
             float ay = Sf(static_cast<float>(nav_top) + sp_nav_y.val * static_cast<float>(nav_step));
-            Gdiplus::SolidBrush br_act(ToGdip(RGB(30, 30, 34)));
+            Gdiplus::SolidBrush br_act(ToGdip(pal.nav_active));
             FillRoundRect(g, Sf(12.0f), ay, Sf(static_cast<float>(kSidebarW - 24)), Sf(static_cast<float>(nav_h)),
                           Sf(8.0f), br_act);
-            Gdiplus::Pen rim(Gdiplus::Color(22, 255, 255, 255), 1.0f);
-            DrawRoundRect(g, Sf(12.0f), ay, Sf(static_cast<float>(kSidebarW - 24)), Sf(static_cast<float>(nav_h)),
-                          Sf(8.0f), rim);
-            // Subtle 3px cobalt selection indicator
-            Gdiplus::SolidBrush ind(ToGdip(kColAccent));
+            if (!pal.alt) {
+                Gdiplus::Pen rim(ToGdip(pal.border_col, 22), 1.0f);
+                DrawRoundRect(g, Sf(12.0f), ay, Sf(static_cast<float>(kSidebarW - 24)), Sf(static_cast<float>(nav_h)),
+                              Sf(8.0f), rim);
+            }
+            // 3px accent selection indicator
+            Gdiplus::SolidBrush ind(ToGdip(pal.nav_ind));
             FillRoundRect(g, Sf(12.0f), ay + Sf(9.0f), Sf(3.0f), Sf(18.0f), Sf(1.5f), ind);
         }
 
@@ -1761,27 +2008,31 @@ public:
             bool active = (active_tab == i);
             bool hov = IsHovered(HitKind::Nav, i);
             if (hov && !active) {
-                Gdiplus::SolidBrush br_h(ToGdip(RGB(23, 23, 26)));
+                Gdiplus::SolidBrush br_h(ToGdip(pal.nav_hov));
                 FillRoundRect(g, Sf(12.0f), Sf(static_cast<float>(ry)),
                               Sf(static_cast<float>(kSidebarW - 24)), Sf(static_cast<float>(nav_h)),
                               Sf(8.0f), br_h);
             }
-            COLORREF icon_col = active ? kColText : (hov ? kColSecondary : kColMuted);
+            COLORREF icon_col = active ? pal.nav_active_fg
+                                       : (hov ? (pal.alt ? kAltCrimson : pal.text) : (pal.alt ? kAltNavy : pal.muted));
             DrawNavIcon(g, i, Sf(32.0f), Sf(static_cast<float>(ry + nav_h / 2)),
-                        static_cast<float>(dpi) / 96.0f, ToGdip(icon_col));
-            Gdiplus::SolidBrush tbr(ToGdip(active ? kColText : (hov ? kColText : kColSecondary)));
+                        static_cast<float>(dpi) / 96.0f, ToGdip(icon_col),
+                        active ? pal.nav_active : (hov ? pal.nav_hov : pal.sidebar));
+            COLORREF lbl_col = active ? pal.nav_active_fg
+                                      : (hov ? (pal.alt ? kAltCrimson : pal.text) : (pal.alt ? kAltNavy : pal.secondary));
+            Gdiplus::SolidBrush tbr(ToGdip(lbl_col));
             draw_txt(50, ry, kSidebarW - 68, nav_h, nav_labels[i], active ? f_body_semi : f_body, tbr);
         }
 
-        // ---- Sidebar Bottom Action Rail ----
-        {
+        // ---- Action Rail (Default: sidebar bottom-left; Alternate theme: right footer + dedicated bottom-left art) ----
+        const bool ready = data_status.has_libs && data_status.has_depot;
+        if (!IsAltTheme()) {
             if (latest_release.update_available) {
                 std::wstring up_lbl = L"Update v" + Utf8ToWide(latest_release.latest_version);
                 DrawButton(g, f_sub_semi, 16, 388, kSidebarW - 32, 28, up_lbl.c_str(),
                            HitKind::BtnOpenUpdate, 0, false, true);
             }
             g.DrawLine(&rail_div, Sf(16.0f), Sf(428.0f), Sf(static_cast<float>(kSidebarW - 16)), Sf(428.0f));
-            bool ready = data_status.has_libs && data_status.has_depot;
             Gdiplus::SolidBrush dot(ToGdip(ready ? kColGreen : kColAmber));
             g.FillEllipse(&dot, Sf(20.0f), Sf(447.0f), Sf(7.0f), Sf(7.0f));
             draw_txt(35, 440, 165, 22, ready ? L"Ready to launch" : L"Game files needed", f_sub, br_sec);
@@ -1789,84 +2040,127 @@ public:
             DrawButton(g, f_body_semi, 16, 470, kSidebarW - 32, 38, L"Play", HitKind::BtnPlay, 0, true);
             DrawButton(g, f_sub, 16, 516, 88, 28, L"Save", HitKind::BtnSave);
             DrawButton(g, f_sub, 112, 516, 88, 28, L"Reset", HitKind::BtnReset);
+        } else {
+            if (latest_release.update_available) {
+                std::wstring up_lbl = L"Update v" + Utf8ToWide(latest_release.latest_version);
+                DrawButton(g, f_sub_semi, 16, 250, kSidebarW - 32, 26, up_lbl.c_str(),
+                           HitKind::BtnOpenUpdate, 0, false, true);
+            }
+            // Dedicated bottom-left space (y=286..600) with zero overlap on any element
+            if (bmp_teto_full) {
+                const int mx = 42;
+                const int my = 290;
+                const int mw = 132;
+                const int mh = 310;
+                AddZone(mx, my, mw, mh, HitKind::TetoMascot, 0);
+                float sc = sp_mascot_bounce.val;
+                Gdiplus::GraphicsState gs = g.Save();
+                if (std::fabs(sc - 1.0f) > 0.001f) {
+                    float cx = Sf(static_cast<float>(mx) + mw * 0.5f);
+                    float cy = Sf(static_cast<float>(my + mh));
+                    g.TranslateTransform(cx, cy);
+                    g.ScaleTransform(sc, sc);
+                    g.TranslateTransform(-cx, -cy);
+                }
+                g.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
+                g.DrawImage(bmp_teto_full.get(),
+                            Sf(static_cast<float>(mx)), Sf(static_cast<float>(my)),
+                            Sf(static_cast<float>(mw)), Sf(static_cast<float>(mh)));
+                g.Restore(gs);
+            }
+            // Right-pane bottom footer bar (y=544..600, completely clear of all 4 tabs)
+            g.DrawLine(&rail_div, Sf(static_cast<float>(kContentX)), Sf(544.0f),
+                       Sf(static_cast<float>(kContentX + kContentW)), Sf(544.0f));
+            Gdiplus::SolidBrush dot(ToGdip(ready ? kAltCrimson : kAltMagenta));
+            g.FillEllipse(&dot, Sf(static_cast<float>(kContentX + 2)), Sf(572.0f), Sf(8.0f), Sf(8.0f));
+            draw_txt(kContentX + 18, 560, 210, 32, ready ? L"Ready to launch" : L"Game files needed", f_sub_semi, br_text);
+
+            DrawButton(g, f_sub,       kContentX + 230, 558, 84,  34, L"Reset", HitKind::BtnReset);
+            DrawButton(g, f_sub,       kContentX + 322, 558, 84,  34, L"Save",  HitKind::BtnSave);
+            DrawButton(g, f_body_semi, kContentX + 414, 558, 114, 34, L"Play",  HitKind::BtnPlay, 0, true);
         }
 
         // ---- Right Content Header ----
         draw_txt(kContentX, 22, 260, 28, nav_labels[active_tab], f_page_title, br_text);
         if (!status_toast.empty()) {
-            Gdiplus::SolidBrush br_toast(ToGdip(status_toast_col));
-            draw_txt(kContentX + 240, 24, kContentW - 240, 24, status_toast.c_str(), f_sub, br_toast, &sf_right);
+            COLORREF tcol = (pal.alt && status_toast_col == kColSecondary) ? kAltCrimson : status_toast_col;
+            Gdiplus::SolidBrush br_toast(ToGdip(tcol));
+            draw_txt(kContentX + 240, 24, kContentW - 240, 24, status_toast.c_str(), f_sub_semi, br_toast, &sf_right);
         }
 
         // ---- Active Pane ----
         if (active_tab == 0) {
             // Group 1: Windowing (2 rows x 52px = 104px, y=68..172)
             DrawGroupedContainer(g, kContentX, 68, kContentW, 104, {120});
-            draw_txt(kContentX + 16, 68, 160, 52, L"Window mode", f_body, br_text);
+            draw_txt(kContentX + 16, 68, 160, 52, L"Window mode", pal.alt ? f_body_semi : f_body, br_card_txt);
             DrawSegmented(g, f_sub_semi, kContentX + 216, 78, 296, 32,
                           {L"Windowed", L"Borderless", L"Fullscreen"},
                           static_cast<int>(cfg.window_mode), sp_winmode.val, HitKind::WindowMode);
 
-            draw_txt(kContentX + 16, 120, 160, 52, L"Resolution", f_body, br_text);
+            draw_txt(kContentX + 16, 120, 160, 52, L"Resolution", pal.alt ? f_body_semi : f_body, br_card_txt);
             if (IsCustomRes()) {
                 DrawDropdownButton(g, f_body, kContentX + 216, 130, 132, 32, kResChoices[res_idx].label, HitKind::DropRes);
                 DrawInputShell(g, 602, 131, 64, 30);
-                draw_txt(668, 131, 12, 30, L"x", f_sub, br_mut);
+                draw_txt(668, 131, 12, 30, L"x", f_sub, br_card_sub);
                 DrawInputShell(g, 676, 131, 64, 30);
-                draw_txt(744, 131, 20, 30, L"px", f_sub, br_mut);
+                draw_txt(744, 131, 20, 30, L"px", f_sub, br_card_sub);
             } else {
                 DrawDropdownButton(g, f_body, kContentX + 296, 130, 216, 32, kResChoices[res_idx].label, HitKind::DropRes);
             }
 
             // Group 2: Frame pacing (3 rows x 52px = 156px, y=188..344)
             DrawGroupedContainer(g, kContentX, 188, kContentW, 156, {240, 292});
-            draw_txt(kContentX + 16, 188, 200, 52, L"V-Sync", f_body, br_text);
+            draw_txt(kContentX + 16, 188, 200, 52, L"V-Sync", pal.alt ? f_body_semi : f_body, br_card_txt);
             DrawToggleSwitch(g, kContentX + kContentW - 60, 202, sp_vsync.val, HitKind::ToggleVsync);
 
-            draw_txt(kContentX + 16, 240, 200, 52, L"Frame rate cap", f_body, br_text);
+            draw_txt(kContentX + 16, 240, 200, 52, L"Frame rate cap", pal.alt ? f_body_semi : f_body, br_card_txt);
             DrawDropdownButton(g, f_body, kContentX + 336, 250, 176, 32, kFpsChoices[fps_idx].label, HitKind::DropFps);
 
-            draw_txt(kContentX + 16, 298, 240, 20, L"Menu frame rate", f_body, br_text);
-            draw_txt(kContentX + 16, 318, 280, 18, L"Remove the 30 FPS menu limit", f_sub, br_mut);
+            draw_txt(kContentX + 16, 298, 240, 20, L"Menu frame rate", pal.alt ? f_body_semi : f_body, br_card_txt);
+            draw_txt(kContentX + 16, 318, 280, 18, L"Remove the 30 FPS menu limit", f_sub, br_card_sub);
             DrawToggleSwitch(g, kContentX + kContentW - 60, 306, sp_menu_fps.val, HitKind::ToggleMenuFps);
 
             // Quiet in-game shortcuts with crisp keycaps
             DrawMiniKeycap(g, f_mono, kContentX, 368, 34, L"F10");
-            draw_txt(kContentX + 42, 368, 148, 22, L"Cycle window mode", f_sub, br_mut);
+            draw_txt(kContentX + 42, 368, 148, 22, L"Cycle window mode", f_sub, pal.alt ? br_text : br_mut);
             DrawMiniKeycap(g, f_mono, kContentX + 206, 368, 34, L"F11");
-            draw_txt(kContentX + 248, 368, 160, 22, L"Toggle fullscreen", f_sub, br_mut);
+            draw_txt(kContentX + 248, 368, 160, 22, L"Toggle fullscreen", f_sub, pal.alt ? br_text : br_mut);
         } else if (active_tab == 1) {
             // Group 1: Rendering (3 rows x 52px = 156px, y=68..224)
             DrawGroupedContainer(g, kContentX, 68, kContentW, 156, {120, 172});
-            draw_txt(kContentX + 16, 68, 150, 52, L"Quality", f_body, br_text);
+            draw_txt(kContentX + 16, 68, 150, 52, L"Quality", pal.alt ? f_body_semi : f_body, br_card_txt);
             DrawSegmented(g, f_sub_semi, kContentX + 196, 78, 316, 32,
                           {L"Low", L"Medium", L"High", L"Ultra"},
                           static_cast<int>(cfg.quality_preset), sp_quality.val, HitKind::Quality);
 
-            draw_txt(kContentX + 16, 120, 240, 52, L"Render scale", f_body, br_text);
+            draw_txt(kContentX + 16, 120, 240, 52, L"Render scale", pal.alt ? f_body_semi : f_body, br_card_txt);
             DrawDropdownButton(g, f_body, kContentX + 372, 130, 140, 32, kScaleChoices[scale_idx].label, HitKind::DropScale);
 
-            draw_txt(kContentX + 16, 172, 240, 52, L"Anisotropic filtering", f_body, br_text);
+            draw_txt(kContentX + 16, 172, 240, 52, L"Anisotropic filtering", pal.alt ? f_body_semi : f_body, br_card_txt);
             DrawDropdownButton(g, f_body, kContentX + 372, 182, 140, 32, kAnisoChoices[aniso_idx].label, HitKind::DropAniso);
 
-            // Group 2: Verbose logs + Online mode (2 rows: y=240..356)
-            DrawGroupedContainer(g, kContentX, 240, kContentW, 112, {292});
-            draw_txt(kContentX + 16, 240, 240, 52, L"Verbose logs", f_body, br_text);
+            // Group 2: Verbose logs + Online mode + Discord Rich Presence (3 rows: y=240..412)
+            DrawGroupedContainer(g, kContentX, 240, kContentW, 172, {292, 352});
+            draw_txt(kContentX + 16, 240, 240, 52, L"Verbose logs", pal.alt ? f_body_semi : f_body, br_card_txt);
             DrawToggleSwitch(g, kContentX + kContentW - 60, 254, sp_verbose.val, HitKind::ToggleVerbose);
 
-            draw_txt(kContentX + 16, 300, 260, 20, L"Online mode", f_body, br_text);
-            draw_txt(kContentX + 16, 322, 430, 18, L"Allow internet access for private servers (Project Resurrection)", f_sub, br_mut);
+            draw_txt(kContentX + 16, 300, 260, 20, L"Online mode", pal.alt ? f_body_semi : f_body, br_card_txt);
+            draw_txt(kContentX + 16, 322, 430, 18, L"Allow internet access for private servers (Project Resurrection)", f_sub, br_card_sub);
             DrawToggleSwitch(g, kContentX + kContentW - 60, 310, sp_online_mode.val, HitKind::ToggleOnlineMode);
+
+            draw_txt(kContentX + 16, 360, 260, 20, L"Discord Rich Presence", pal.alt ? f_body_semi : f_body, br_card_txt);
+            draw_txt(kContentX + 16, 382, 430, 18, L"Show Real Racing 3 PC Port activity on your Discord profile", f_sub, br_card_sub);
+            DrawToggleSwitch(g, kContentX + kContentW - 60, 370, sp_discord_rpc.val, HitKind::ToggleDiscordRpc);
         } else if (active_tab == 2) {
             // Section: Keyboard
-            draw_txt(kContentX, 64, 200, 20, L"Keyboard", f_sub_semi, br_sec);
+            draw_txt(kContentX, 64, 200, 20, L"Keyboard", f_sub_semi, pal.alt ? br_text : br_sec);
             DrawButton(g, f_sub, kContentX + kContentW - 92, 58, 92, 26, L"Reset keys", HitKind::BtnResetKeys);
 
             // Steering tuning row (y=92..144)
             DrawGroupedContainer(g, kContentX, 92, kContentW, 52);
-            draw_txt(kContentX + 16, 92, 168, 52, L"Steering speed", f_body, br_text);
+            draw_txt(kContentX + 16, 92, 168, 52, L"Steering speed", pal.alt ? f_body_semi : f_body, br_card_txt);
             DrawInputShell(g, 434, 103, 62, 30);
-            draw_txt(kContentX + 276, 92, 168, 52, L"Steering return", f_body, br_text);
+            draw_txt(kContentX + 276, 92, 168, 52, L"Steering return", pal.alt ? f_body_semi : f_body, br_card_txt);
             DrawInputShell(g, 694, 103, 62, 30);
 
             // Keybind 2-column grid (y=156..340, 4 rows x 46px)
@@ -1877,20 +2171,20 @@ public:
                 int rx = (col == 0) ? (kContentX + 16) : (kContentX + 276);
                 int kx = (col == 0) ? (kContentX + 128) : (kContentX + 388);
                 int ry = 156 + row * 46;
-                draw_txt(rx, ry, 108, 46, kKeySlots[i].label, f_body, br_text);
+                draw_txt(rx, ry, 108, 46, kKeySlots[i].label, pal.alt ? f_body_semi : f_body, br_card_txt);
                 bool waiting = (listening_key_slot == i);
                 std::wstring key_txt = waiting ? L"Press key" : Utf8ToWide(cfg.*(kKeySlots[i].field));
                 DrawKeycapButton(g, f_mono_semi, kx, ry + 9, 124, 28, key_txt.c_str(), HitKind::KeyBind, i, waiting);
             }
 
-            // Section: Gamepad (no red controller pointer note as requested)
-            draw_txt(kContentX, 360, 140, 20, L"Gamepad", f_sub_semi, br_sec);
-            draw_txt(kContentX + 180, 360, kContentW - 180, 20, L"Xbox · PlayStation · Switch Pro", f_sub, br_mut, &sf_right);
+            // Section: Gamepad
+            draw_txt(kContentX, 360, 140, 20, L"Gamepad", f_sub_semi, pal.alt ? br_text : br_sec);
+            draw_txt(kContentX + 180, 360, kContentW - 180, 20, L"Xbox · PlayStation · Switch Pro", f_sub, pal.alt ? br_sec : br_mut, &sf_right);
 
             DrawGroupedContainer(g, kContentX, 386, kContentW, 120, {426, 466});
             auto draw_pad_cell = [&](int x, int y, const wchar_t* act, const wchar_t* bind) {
-                draw_txt(x, y, 76, 40, act, f_sub, br_mut);
-                draw_txt(x + 76, y, 174, 40, bind, f_sub, br_text);
+                draw_txt(x, y, 76, 40, act, f_sub_semi, br_card_sub);
+                draw_txt(x + 76, y, 174, 40, bind, f_sub, br_card_txt);
             };
             draw_pad_cell(kContentX + 16,  386, L"Throttle",  L"A / Cross, RT / R2");
             draw_pad_cell(kContentX + 276, 386, L"Camera",    L"LB / L1, Y / Triangle");
@@ -1907,30 +2201,29 @@ public:
                          -1, &f_sub,
                          Gdiplus::RectF(Sf(static_cast<float>(kContentX)), Sf(62.0f),
                                         Sf(static_cast<float>(kContentW)), Sf(40.0f)),
-                         &sf_wrap, &br_sec);
+                         &sf_wrap, pal.alt ? &br_text : &br_sec);
 
             // Group 1: Android APK + Data folder + verification row (y=114..274)
             DrawGroupedContainer(g, kContentX, 114, kContentW, 160, {168, 222});
-            draw_txt(kContentX + 16, 114, 96, 54, L"Android APK", f_body, br_text);
+            draw_txt(kContentX + 16, 114, 96, 54, L"Android APK", pal.alt ? f_body_semi : f_body, br_card_txt);
             DrawInputShell(g, 352, 127, 244, 30);
             DrawButton(g, f_sub, 604, 127, 70, 30, L"Browse", HitKind::BtnBrowseApk);
             DrawButton(g, f_sub_semi, 682, 127, 74, 30, L"Extract", HitKind::BtnExtractApk);
 
-            draw_txt(kContentX + 16, 168, 96, 54, L"Data folder", f_body, br_text);
+            draw_txt(kContentX + 16, 168, 96, 54, L"Data folder", pal.alt ? f_body_semi : f_body, br_card_txt);
             DrawInputShell(g, 352, 181, 324, 30);
             DrawButton(g, f_sub, 684, 181, 72, 30, L"Browse", HitKind::BtnBrowseData);
 
-            bool ready = data_status.has_libs && data_status.has_depot;
-            Gdiplus::SolidBrush dot(ToGdip(ready ? kColGreen : kColAmber));
+            Gdiplus::SolidBrush dot(ToGdip(pal.alt ? (ready ? kAltCrimson : kAltNavy) : (ready ? kColGreen : kColAmber)));
             g.FillEllipse(&dot, Sf(static_cast<float>(kContentX + 18)), Sf(244.0f), Sf(7.0f), Sf(7.0f));
             std::wstring st_main = Utf8ToWide(data_status.summary);
-            draw_txt(kContentX + 34, 226, kContentW - 50, 44, st_main.c_str(), f_sub, ready ? br_text : br_sec);
+            draw_txt(kContentX + 34, 226, kContentW - 50, 44, st_main.c_str(), f_sub, ready ? br_card_txt : br_card_sub);
 
             // Section: Save data (y=298..452)
-            draw_txt(kContentX, 296, 160, 20, L"Save data", f_sub_semi, br_sec);
+            draw_txt(kContentX, 296, 160, 20, L"Save data", f_sub_semi, pal.alt ? br_text : br_sec);
             std::wstring cnt = std::to_wstring(data_status.save_file_count) +
                                (data_status.save_file_count == 1 ? L" file" : L" files");
-            draw_txt(kContentX + 200, 296, kContentW - 200, 20, cnt.c_str(), f_mono, br_mut, &sf_right);
+            draw_txt(kContentX + 200, 296, kContentW - 200, 20, cnt.c_str(), f_mono, pal.alt ? br_sec : br_mut, &sf_right);
 
             DrawGroupedContainer(g, kContentX, 322, kContentW, 130, {386});
             std::wstring save_path = Utf8ToWide((std::filesystem::path(cfg.userdata_dir) / "doc").string());
@@ -1939,9 +2232,9 @@ public:
             sf_path.SetLineAlignment(Gdiplus::StringAlignmentCenter);
             sf_path.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
             sf_path.SetTrimming(Gdiplus::StringTrimmingEllipsisPath);
-            draw_txt(kContentX + 16, 330, kContentW - 32, 22, save_path.c_str(), f_mono, br_text, &sf_path);
+            draw_txt(kContentX + 16, 330, kContentW - 32, 22, save_path.c_str(), f_mono, br_card_txt, &sf_path);
             draw_txt(kContentX + 16, 354, kContentW - 32, 20,
-                     L"Supports character.2.dat or .zip backups. Existing saves are backed up first.", f_sub, br_mut);
+                     L"Supports character.2.dat or .zip backups. Existing saves are backed up first.", f_sub, br_card_sub);
 
             DrawButton(g, f_sub_semi, kContentX + 16,  402, 160, 34, L"Import save", HitKind::BtnImportSave);
             DrawButton(g, f_sub_semi, kContentX + 184, 402, 160, 34, L"Export save", HitKind::BtnExportSave);
@@ -1949,20 +2242,34 @@ public:
 
             // Section: Port updates (y=470..532)
             DrawGroupedContainer(g, kContentX, 470, kContentW, 62);
-            draw_txt(kContentX + 16, 479, 200, 20, L"Updates", f_body, br_text);
+            draw_txt(kContentX + 16, 479, 200, 20, L"Updates", pal.alt ? f_body_semi : f_body, br_card_txt);
             std::wstring ust = update_status_line.empty()
                                    ? (L"v" + Utf8ToWide(effective_version))
                                    : update_status_line;
-            Gdiplus::SolidBrush br_ust(ToGdip(latest_release.update_available ? kColAmber : kColMuted));
+            Gdiplus::SolidBrush br_ust(ToGdip(latest_release.update_available ? (pal.alt ? kAltCrimson : kColAmber) : pal.card_sub));
             draw_txt(kContentX + 16, 501, 224, 18, ust.c_str(), f_sub, br_ust);
 
-            draw_txt(kContentX + 248, 470, 88, 62, L"Auto-update", f_sub, br_sec, &sf_right);
+            draw_txt(kContentX + 248, 470, 88, 62, L"Auto-update", f_sub, pal.alt ? br_card_txt : br_sec, &sf_right);
             DrawToggleSwitch(g, kContentX + 346, 489, sp_auto_update.val, HitKind::ToggleAutoUpdate);
 
             const wchar_t* chk_lbl = update_checking ? L"Checking..."
                                                      : (latest_release.update_available ? L"Update" : L"Check now");
             DrawButton(g, f_sub_semi, kContentX + 412, 485, 100, 32, chk_lbl,
                        HitKind::BtnCheckUpdate, 0, false, latest_release.update_available);
+        }
+
+        // Discreet hidden transparent pear icon in the bottom-right corner margin
+        if (bmp_teto_pear) {
+            const int px = kBaseW - 25;
+            const int py = BaseHeight() - 26;
+            const int psz = 21;
+            AddZone(px - 2, py - 2, psz + 4, psz + 4, HitKind::PearToggle, 0);
+            const bool hov = IsHovered(HitKind::PearToggle, 0);
+            const float alpha = hov ? 0.92f : (IsAltTheme() ? 0.34f : 0.22f);
+            DrawBitmapWithOpacity(g, bmp_teto_pear.get(),
+                                  Sf(static_cast<float>(px)), Sf(static_cast<float>(py)),
+                                  Sf(static_cast<float>(psz)), Sf(static_cast<float>(psz)),
+                                  alpha);
         }
 
         BitBlt(hdc, 0, 0, cw, ch, mem_dc, 0, 0, SRCCOPY);
@@ -2010,7 +2317,7 @@ public:
             case HitKind::DropRes: {
                 std::vector<std::wstring> items;
                 for (const auto& r : kResChoices) items.emplace_back(r.label);
-                int pick = ShowCustomDropdown(hwnd, hinst, dpi, FindZoneRect(kind), items, res_idx);
+                int pick = ShowCustomDropdown(hwnd, hinst, dpi, FindZoneRect(kind), items, res_idx, pal);
                 if (pick >= 0 && pick != res_idx) {
                     res_idx = pick;
                     dirty = true;
@@ -2022,7 +2329,7 @@ public:
             case HitKind::DropFps: {
                 std::vector<std::wstring> items;
                 for (const auto& f : kFpsChoices) items.emplace_back(f.label);
-                int pick = ShowCustomDropdown(hwnd, hinst, dpi, FindZoneRect(kind), items, fps_idx);
+                int pick = ShowCustomDropdown(hwnd, hinst, dpi, FindZoneRect(kind), items, fps_idx, pal);
                 if (pick >= 0 && pick != fps_idx) {
                     fps_idx = pick;
                     cfg.fps_cap = kFpsChoices[fps_idx].fps;
@@ -2034,7 +2341,7 @@ public:
             case HitKind::DropScale: {
                 std::vector<std::wstring> items;
                 for (const auto& s : kScaleChoices) items.emplace_back(s.label);
-                int pick = ShowCustomDropdown(hwnd, hinst, dpi, FindZoneRect(kind), items, scale_idx);
+                int pick = ShowCustomDropdown(hwnd, hinst, dpi, FindZoneRect(kind), items, scale_idx, pal);
                 if (pick >= 0 && pick != scale_idx) {
                     scale_idx = pick;
                     cfg.render_scale = kScaleChoices[scale_idx].scale;
@@ -2046,7 +2353,7 @@ public:
             case HitKind::DropAniso: {
                 std::vector<std::wstring> items;
                 for (const auto& a : kAnisoChoices) items.emplace_back(a.label);
-                int pick = ShowCustomDropdown(hwnd, hinst, dpi, FindZoneRect(kind), items, aniso_idx);
+                int pick = ShowCustomDropdown(hwnd, hinst, dpi, FindZoneRect(kind), items, aniso_idx, pal);
                 if (pick >= 0 && pick != aniso_idx) {
                     aniso_idx = pick;
                     cfg.anisotropy = kAnisoChoices[aniso_idx].aniso;
@@ -2081,6 +2388,25 @@ public:
                 sp_online_mode.target = cfg.online_mode ? 1.0f : 0.0f;
                 dirty = true;
                 SetToast(L"Unsaved changes");
+                StartAnimTimer();
+                break;
+            case HitKind::ToggleDiscordRpc:
+                cfg.discord_rpc = !cfg.discord_rpc;
+                sp_discord_rpc.target = cfg.discord_rpc ? 1.0f : 0.0f;
+                dirty = true;
+                SetToast(L"Unsaved changes");
+                StartAnimTimer();
+                break;
+            case HitKind::PearToggle:
+                cfg.ui_theme = (cfg.ui_theme == "teto") ? "" : "teto";
+                ApplyThemeChrome(true);
+                SaveConfig(config_path, cfg);
+                break;
+            case HitKind::TetoMascot:
+                PlaySoundW(reinterpret_cast<LPCWSTR>(kTetoVoiceWav), nullptr,
+                           SND_MEMORY | SND_ASYNC | SND_NODEFAULT);
+                sp_mascot_bounce.val = 1.05f;
+                sp_mascot_bounce.target = 1.0f;
                 StartAnimTimer();
                 break;
             case HitKind::KeyBind:
@@ -2225,11 +2551,14 @@ public:
             case HitKind::BtnReset: {
                 std::string k_apk = cfg.apk_path, k_ro = cfg.readonly_files_dir;
                 std::string k_ud = cfg.userdata_dir, k_wb = cfg.work_bins_dir;
+                std::string k_theme = cfg.ui_theme, k_dapp = cfg.discord_app_id;
                 cfg = PcConfig{};
                 cfg.apk_path = k_apk;
                 cfg.readonly_files_dir = k_ro;
                 cfg.userdata_dir = k_ud;
                 cfg.work_bins_dir = k_wb;
+                cfg.ui_theme = k_theme;
+                cfg.discord_app_id = k_dapp;
                 ApplyPortableDefaultPaths(cfg);
                 SyncIndicesFromConfig();
                 PopulateEditsFromConfig();
@@ -2239,6 +2568,7 @@ public:
                 sp_menu_fps.target = cfg.unlock_menu_fps ? 1.0f : 0.0f;
                 sp_verbose.target = cfg.verbose_logs ? 1.0f : 0.0f;
                 sp_online_mode.target = cfg.online_mode ? 1.0f : 0.0f;
+                sp_discord_rpc.target = cfg.discord_rpc ? 1.0f : 0.0f;
                 sp_auto_update.target = cfg.auto_install_updates ? 1.0f : 0.0f;
                 dirty = true;
                 UpdateTabVisibility();
@@ -2353,8 +2683,8 @@ public:
             }
             case WM_CTLCOLOREDIT: {
                 HDC hdc = reinterpret_cast<HDC>(wp);
-                SetTextColor(hdc, kColText);
-                SetBkColor(hdc, kColRaised);
+                SetTextColor(hdc, pal.ctrl_text);
+                SetBkColor(hdc, pal.raised);
                 return reinterpret_cast<LRESULT>(h_br_input);
             }
             case WM_MOUSEMOVE: {
@@ -2428,6 +2758,8 @@ public:
             case WM_DESTROY:
                 alive_flag->store(false, std::memory_order_release);
                 if (anim_timer_on) KillTimer(hwnd, 2);
+                bmp_teto_full.reset();
+                bmp_teto_pear.reset();
                 if (h_ui_font) DeleteObject(h_ui_font);
                 if (h_mono_font) DeleteObject(h_mono_font);
                 if (h_br_input) DeleteObject(h_br_input);
@@ -2463,6 +2795,7 @@ bool RunLauncherUi(const LauncherOptions& opts, PcConfig& out_cfg) {
 
     app.cfg = LoadConfig(app.config_path);
     SaveDefaultConfigIfMissing(app.config_path, app.cfg);
+    app.pal = ThemePalette::Make(app.cfg.ui_theme == "teto");
     app.data_status = CheckGameDataStatus(app.cfg);
 
     HDC screen_dc = GetDC(nullptr);
@@ -2491,7 +2824,7 @@ bool RunLauncherUi(const LauncherOptions& opts, PcConfig& out_cfg) {
     }
 
     DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-    RECT rc{0, 0, app.S(kBaseW), app.S(kBaseH)};
+    RECT rc{0, 0, app.S(kBaseW), app.S(app.BaseHeight())};
     AdjustWindowRectEx(&rc, style, FALSE, 0);
     int win_w = rc.right - rc.left;
     int win_h = rc.bottom - rc.top;
@@ -2528,6 +2861,8 @@ bool RunLauncherUi(const LauncherOptions& opts, PcConfig& out_cfg) {
         out_cfg = app.cfg;
     }
 
+    app.bmp_teto_full.reset();
+    app.bmp_teto_pear.reset();
     if (app.h_icon_large) DestroyIcon(app.h_icon_large);
     if (app.h_icon_small) DestroyIcon(app.h_icon_small);
     Gdiplus::GdiplusShutdown(gdip_token);

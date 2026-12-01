@@ -3,6 +3,7 @@
 #include "config.h"
 #include "configurator.h"
 #include "cpu_dynarmic.h"
+#include "discord_rpc.h"
 #include "dist_tools.h"
 #include "elf_loader.h"
 #include "gles_bridge.h"
@@ -623,6 +624,13 @@ int main(int argc, char** argv) {
     const std::filesystem::path bin_dir(cfg.work_bins_dir);
     LoadedModule* mod_cpp = loader.LoadModule(bin_dir / "libc++_shared.so");
     LoadedModule* mod_fmod = loader.LoadModule(bin_dir / "libfmodex.so");
+    {
+        std::error_code ec;
+        const auto nimble_path = bin_dir / "libNimble.so";
+        if (std::filesystem::is_regular_file(nimble_path, ec)) {
+            loader.LoadModule(nimble_path);
+        }
+    }
     LoadedModule* mod_rr3 = loader.LoadModule(bin_dir / "libRealRacing3.so");
     if (!mod_cpp || !mod_fmod || !mod_rr3) {
         std::fprintf(stderr, "[RR3] Failed to load guest ARM64 libraries from %s\n", cfg.work_bins_dir.c_str());
@@ -671,6 +679,14 @@ int main(int argc, char** argv) {
             auto* insn = reinterpret_cast<uint32_t*>(mod_rr3->load_bias + patch_off);
             if (*insn == 0x2a0003e1u) {
                 *insn = mov_w1_tier;
+            }
+        }
+        // Prevent GuiResourceManager::Init (0x10f8cf8) from rejecting 2048x1536 if it re-runs
+        // after boot/races on <2048px monitors when only the 2048x1536 GUI pack is installed.
+        if (depot_profile.gui_tier == DepotGuiTier::Res2048x1536 && depot_profile.gui_960_count == 0) {
+            auto* skip_2048 = reinterpret_cast<uint32_t*>(mod_rr3->load_bias + 0x10f8edcULL);
+            if (*skip_2048 == 0x54fffd88u) {
+                *skip_2048 = 0xd503201fu; // nop
             }
         }
     }
@@ -779,6 +795,17 @@ int main(int argc, char** argv) {
     });
 
     std::fprintf(stdout, "[RR3] Entering render loop...\n");
+    DiscordRpcClient discord_rpc;
+    if (cfg.discord_rpc) {
+        DiscordActivity act_rpc;
+        act_rpc.details = "Real Racing 3 PC Port by paithon_xd";
+        act_rpc.state = cfg.online_mode ? "Racing Online" : "Racing on PC";
+        act_rpc.large_image = kDefaultDiscordIconUrl;
+        act_rpc.large_text = "Real Racing 3 PC Port by paithon_xd";
+        act_rpc.button_label = "GitHub Repo";
+        act_rpc.button_url = kGithubRepoUrl;
+        discord_rpc.Start(cfg.discord_app_id, act_rpc);
+    }
     bool running = true;
     bool mouse_down = false;
     int frame = 0;
@@ -792,6 +819,7 @@ int main(int argc, char** argv) {
     uint64_t pre_resize_scr = 0;
     uint8_t pre_resize_hdr = 0;
     int pending_resize_frames = 0;
+    uint64_t tuned_dev_cfg = 0;
 
     auto do_resize = [&](int target_w, int target_h, const char* tag) {
         if (target_w <= 0 || target_h <= 0) return;
@@ -956,11 +984,57 @@ int main(int argc, char** argv) {
         }
 
         // RR3 v14.0.1 (stock & compatible patched builds like Project Resurrection):
-        // EA servers enabled "enable_optimized_logic" (0x1f894f8) to cache expired LTS event
-        // lookups; leaving it 0 causes 6.8M/frame string scans (~16 FPS).
+        // 1) EA servers enabled "enable_optimized_logic" (0x1f894f8) to cache expired LTS event
+        //    lookups; leaving it 0 causes 6.8M/frame string scans (~16 FPS).
+        // 2) DeviceSettings (g_deviceConfig @ [bias + 0x1f6df48]):
+        //    - Pin 3D_SCENE_SCALE (+0x74) = 1.0f so EnterRaceScale never shrinks mtScreen/GuiLayout
+        //      during races (prevents post-race shrunken menu UI and keeps 3D races at native res).
+        //    - Boost draw distance on High and Ultra by lowering PIXEL_THRESHOLD_* (+0x3c..+0x48)
+        //      and PROP_MIN_COVERAGE (+0x78) so distant track props/buildings stay rendered longer.
         if (known_rr3_14_0_1) {
             auto* opt_flag = reinterpret_cast<uint8_t*>(mod_rr3->load_bias + 0x1f894f8ULL);
             if (*opt_flag == 0) *opt_flag = 1;
+
+            auto* pp_dev_cfg = *reinterpret_cast<uint64_t**>(mod_rr3->load_bias + 0x1f6df48ULL);
+            uint64_t dev_cfg = pp_dev_cfg ? *pp_dev_cfg : 0;
+            if (dev_cfg && dev_cfg != tuned_dev_cfg) {
+                auto* pix_norm = reinterpret_cast<int32_t*>(dev_cfg + 0x3cULL);
+                auto* pix_cm_n = reinterpret_cast<int32_t*>(dev_cfg + 0x40ULL);
+                auto* pix_cm_h = reinterpret_cast<int32_t*>(dev_cfg + 0x44ULL);
+                auto* pix_cm_l = reinterpret_cast<int32_t*>(dev_cfg + 0x48ULL);
+                auto* scene_scale = reinterpret_cast<float*>(dev_cfg + 0x74ULL);
+                auto* prop_cov = reinterpret_cast<float*>(dev_cfg + 0x78ULL);
+                auto* lemans_hack = reinterpret_cast<uint8_t*>(dev_cfg + 0x1e8ULL);
+
+                // Wait until DeviceSettings::Init has populated valid values (scene_scale > 0).
+                if (*scene_scale > 0.0f && *scene_scale <= 2.0f) {
+                    tuned_dev_cfg = dev_cfg;
+                    const int32_t orig_pn = *pix_norm;
+                    const float orig_ss = *scene_scale;
+                    const float orig_pc = *prop_cov;
+
+                    *scene_scale = 1.0f;
+                    if (cfg.quality_preset == QualityPreset::High) {
+                        *pix_norm = std::min(*pix_norm, 2);
+                        *pix_cm_n = std::min(*pix_cm_n, 8);
+                        *pix_cm_h = std::min(*pix_cm_h, 6);
+                        *pix_cm_l = std::min(*pix_cm_l, 12);
+                        if (*prop_cov > 0.002f) *prop_cov = 0.002f;
+                    } else if (cfg.quality_preset == QualityPreset::Ultra) {
+                        *pix_norm = 1;
+                        *pix_cm_n = std::min(*pix_cm_n, 4);
+                        *pix_cm_h = std::min(*pix_cm_h, 3);
+                        *pix_cm_l = std::min(*pix_cm_l, 6);
+                        if (*prop_cov > 0.0005f) *prop_cov = 0.0005f;
+                        *lemans_hack = 0;
+                    }
+                    std::fprintf(stdout,
+                                 "[RR3] DeviceSettings tuned (%s): 3D_SCENE_SCALE %.2f->%.2f, "
+                                 "PIXEL_THRESHOLD %d->%d, PROP_MIN_COVERAGE %.4f->%.4f\n",
+                                 QualityPresetToDisplayName(cfg.quality_preset),
+                                 orig_ss, *scene_scale, orig_pn, *pix_norm, orig_pc, *prop_cov);
+                }
+            }
         }
 
         // Promote boot GUI-tier view to actual render_w x render_h after AssetDownloadService finishes (frame 12)
@@ -1037,6 +1111,31 @@ int main(int argc, char** argv) {
                 }
             }
         }
+        if (known_rr3_14_0_1 && !need_post_boot_promote && !pending_post_resize_sync && frame > 20) {
+            // Guard against post-race / mid-race controller-connect GuiLayout shrink:
+            // keep GuiLayout dimensions synced to the active render viewport.
+            auto* pp_layout = *reinterpret_cast<uint64_t**>(mod_rr3->load_bias + 0x1f6df18ULL);
+            auto* pp_scr = *reinterpret_cast<uint64_t**>(mod_rr3->load_bias + 0x1f6df40ULL);
+            uint64_t layout = pp_layout ? *pp_layout : 0;
+            uint64_t cur_scr = pp_scr ? *pp_scr : 0;
+            if (layout && cur_scr) {
+                const int lw = *reinterpret_cast<int32_t*>(layout + 8ULL);
+                const int lh = *reinterpret_cast<int32_t*>(layout + 12ULL);
+                const int rw = gles.RenderWidth();
+                const int rh = gles.RenderHeight();
+                if (lw > 0 && lh > 0 && (lw != rw || lh != rh)) {
+                    cpu.CallGuest(mod_rr3->load_bias + 0x11c07a4ULL,
+                                  {layout, static_cast<uint64_t>(rw), static_cast<uint64_t>(rh)});
+                    cpu.CallGuest(mod_rr3->load_bias + 0x11c3260ULL,
+                                  {cur_scr, 0ULL, 0ULL, static_cast<uint64_t>(rw), static_cast<uint64_t>(rh)});
+                    cpu.CallGuest(mod_rr3->load_bias + 0x11c32f4ULL,
+                                  {cur_scr, 0ULL, 0ULL, static_cast<uint64_t>(rw), static_cast<uint64_t>(rh)});
+                    if (IsVerboseLogging()) {
+                        std::fprintf(stdout, "[RR3] Restored drifted GuiLayout %dx%d -> %dx%d\n", lw, lh, rw, rh);
+                    }
+                }
+            }
+        }
         ++frame;
         ++fps_frames;
 
@@ -1089,9 +1188,9 @@ int main(int argc, char** argv) {
             double fps = fps_frames / elapsed;
             char title[192];
             std::snprintf(title, sizeof(title),
-                          "Real Racing 3 PC [%s] | %dx%d | %.1f FPS | Pads:%zu | F10:Mode F11:FS",
+                          "Real Racing 3 PC [%s] | %.1f FPS | Pads:%zu | F10:Mode F11:FS",
                           WindowModeToString(active_mode),
-                          gles.RenderWidth(), gles.RenderHeight(), fps, input.ConnectedGamepadCount());
+                          fps, input.ConnectedGamepadCount());
             SDL_SetWindowTitle(win, title);
             if (IsVerboseLogging()) {
                 std::fprintf(stdout, "[RR3] t=%.1fs frame=%d fps=%.1f drawCalls=%llu\n",
@@ -1124,6 +1223,7 @@ int main(int argc, char** argv) {
                  static_cast<unsigned long long>(audio.EnqueueCount()),
                  audio.SampleRate(), audio.Channels());
 
+    discord_rpc.Shutdown();
     input.Shutdown();
     audio.Shutdown();
     gles.Shutdown();

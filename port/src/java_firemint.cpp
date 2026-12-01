@@ -396,6 +396,68 @@ struct FontState {
 
         hr = analysis->GetAlphaTextureBounds(DWRITE_TEXTURE_CLEARTYPE_3x1, &out_bounds);
         if (FAILED(hr) || out_bounds.right <= out_bounds.left || out_bounds.bottom <= out_bounds.top) {
+            analysis->Release();
+            analysis = nullptr;
+
+            // DirectWrite skips ClearType textures for oversized glyphs (e.g. large r3_decals.ttf icons).
+            // Supersample 2x with ALIASED_1x1 and box-filter down so edges stay smooth instead of jagged 1-bit.
+            if (run.fontEmSize <= 256.0f) {
+                std::vector<float> ss_advs(advs.size());
+                for (size_t i = 0; i < advs.size(); ++i) ss_advs[i] = adv_ptr[i] * 2.0f;
+                DWRITE_GLYPH_RUN ss_run = run;
+                ss_run.fontEmSize = run.fontEmSize * 2.0f;
+                ss_run.glyphAdvances = ss_advs.data();
+                IDWriteGlyphRunAnalysis* ss_an = nullptr;
+                HRESULT ss_hr = factory->CreateGlyphRunAnalysis(
+                    &ss_run, 1.0f, &xform,
+                    DWRITE_RENDERING_MODE_ALIASED,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                    origin_x * 2.0f, origin_y * 2.0f, &ss_an);
+                RECT ss_rb{};
+                if (SUCCEEDED(ss_hr) && ss_an &&
+                    SUCCEEDED(ss_an->GetAlphaTextureBounds(DWRITE_TEXTURE_ALIASED_1x1, &ss_rb)) &&
+                    ss_rb.right > ss_rb.left && ss_rb.bottom > ss_rb.top) {
+                    int sw = ss_rb.right - ss_rb.left;
+                    int sh = ss_rb.bottom - ss_rb.top;
+                    std::vector<uint8_t> ss_a(static_cast<size_t>(sw) * sh, 0);
+                    if (SUCCEEDED(ss_an->CreateAlphaTexture(DWRITE_TEXTURE_ALIASED_1x1, &ss_rb,
+                                                            ss_a.data(), static_cast<UINT32>(ss_a.size())))) {
+                        ss_an->Release();
+                        int dl = (ss_rb.left >= 0) ? (ss_rb.left / 2) : ((ss_rb.left - 1) / 2);
+                        int dt = (ss_rb.top >= 0) ? (ss_rb.top / 2) : ((ss_rb.top - 1) / 2);
+                        int dr = (ss_rb.right >= 0) ? ((ss_rb.right + 1) / 2) : (ss_rb.right / 2);
+                        int db = (ss_rb.bottom >= 0) ? ((ss_rb.bottom + 1) / 2) : (ss_rb.bottom / 2);
+                        int dw = std::max(1, dr - dl);
+                        int dh = std::max(1, db - dt);
+                        out_bounds = RECT{dl, dt, dl + dw, dt + dh};
+                        out_alpha.assign(static_cast<size_t>(dw) * dh, 0);
+                        for (int y = 0; y < dh; ++y) {
+                            for (int x = 0; x < dw; ++x) {
+                                uint32_t sum = 0;
+                                for (int sy = 0; sy < 2; ++sy) {
+                                    int iy = (dt + y) * 2 + sy - ss_rb.top;
+                                    if (iy < 0 || iy >= sh) continue;
+                                    for (int sx = 0; sx < 2; ++sx) {
+                                        int ix = (dl + x) * 2 + sx - ss_rb.left;
+                                        if (ix < 0 || ix >= sw) continue;
+                                        sum += ss_a[static_cast<size_t>(iy) * sw + ix];
+                                    }
+                                }
+                                out_alpha[static_cast<size_t>(y) * dw + x] = static_cast<uint8_t>(sum / 4);
+                            }
+                        }
+                        return true;
+                    }
+                }
+                if (ss_an) ss_an->Release();
+            }
+
+            hr = factory->CreateGlyphRunAnalysis(
+                &run, 1.0f, &xform,
+                DWRITE_RENDERING_MODE_ALIASED,
+                DWRITE_MEASURING_MODE_NATURAL,
+                origin_x, origin_y, &analysis);
+            if (FAILED(hr) || !analysis) return false;
             hr = analysis->GetAlphaTextureBounds(DWRITE_TEXTURE_ALIASED_1x1, &out_bounds);
             if (FAILED(hr) || out_bounds.right <= out_bounds.left || out_bounds.bottom <= out_bounds.top) {
                 analysis->Release();
@@ -768,22 +830,22 @@ void FiremintRuntime::RegisterClasses() {
         d.static_methods["toggleIdleMode"] = [](FakeJvm&, uint64_t, const auto&) { return JniVal::Void(); };
         d.static_methods["memoryProbe"] = [](FakeJvm&, uint64_t, const auto&) { return JniVal::Void(); };
         d.static_methods["exitApp"] = [this](FakeJvm&, uint64_t, const auto&) { should_exit_ = true; return JniVal::Void(); };
-        d.static_methods["openURL"] = [this](FakeJvm& j, uint64_t, const auto& a) {
+        d.static_methods["openURL"] = [](FakeJvm& j, uint64_t, const auto& a) {
             if (!a.empty()) {
                 std::string url = j.GetStringUtf(a[0].AsObj());
                 std::string low = url;
                 std::transform(low.begin(), low.end(), low.begin(),
                                [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-                if (cfg_.online_mode && (low.rfind("https://", 0) == 0 || low.rfind("http://", 0) == 0)) {
+                if (low.rfind("https://", 0) == 0 || low.rfind("http://", 0) == 0) {
                     int wlen = MultiByteToWideChar(CP_UTF8, 0, url.c_str(), static_cast<int>(url.size()), nullptr, 0);
                     if (wlen > 0) {
                         std::wstring wurl(static_cast<size_t>(wlen), L'\0');
                         MultiByteToWideChar(CP_UTF8, 0, url.c_str(), static_cast<int>(url.size()), wurl.data(), wlen);
-                        std::fprintf(stdout, "[ONLINE] Platform.openURL -> %s\n", url.c_str());
+                        std::fprintf(stdout, "[RR3] Opening URL in browser: %s\n", url.c_str());
                         ShellExecuteW(nullptr, L"open", wurl.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
                     }
                 } else if (IsVerboseLogging()) {
-                    std::fprintf(stdout, "[OFFLINE] Platform.openURL suppressed: %s\n", url.c_str());
+                    std::fprintf(stdout, "[RR3] Platform.openURL ignored non-HTTP URI: %s\n", url.c_str());
                 }
             }
             return JniVal::Void();
@@ -859,12 +921,20 @@ void FiremintRuntime::RegisterClasses() {
             int tex_w = NextPOT(w);
             int tex_h = NextPOT(h);
 
-            // Flip Y and place at (0, tex_h - h) matching Platform.java:558-572
+            // Flip Y and premultiply RGB by alpha (matches Android BitmapFactory + GLUtils.texSubImage2D)
             std::vector<uint8_t> flipped(static_cast<size_t>(w) * h * 4);
             for (int y = 0; y < h; ++y) {
-                std::memcpy(flipped.data() + static_cast<size_t>(h - 1 - y) * w * 4,
-                            pixels + static_cast<size_t>(y) * w * 4,
-                            static_cast<size_t>(w) * 4);
+                const uint8_t* src_row = pixels + static_cast<size_t>(y) * w * 4;
+                uint8_t* dst_row = flipped.data() + static_cast<size_t>(h - 1 - y) * w * 4;
+                for (int x = 0; x < w; ++x) {
+                    const uint8_t* sp = src_row + static_cast<size_t>(x) * 4;
+                    uint8_t* dp = dst_row + static_cast<size_t>(x) * 4;
+                    const uint32_t a = sp[3];
+                    dp[0] = static_cast<uint8_t>((sp[0] * a + 127) / 255);
+                    dp[1] = static_cast<uint8_t>((sp[1] * a + 127) / 255);
+                    dp[2] = static_cast<uint8_t>((sp[2] * a + 127) / 255);
+                    dp[3] = static_cast<uint8_t>(a);
+                }
             }
             stbi_image_free(pixels);
 
@@ -1211,10 +1281,14 @@ void FiremintRuntime::RegisterClasses() {
                         uint8_t a = alpha[static_cast<size_t>(y) * rw + x];
                         if (a) {
                             size_t idx = (static_cast<size_t>(dy) * tw + dx) * 4;
-                            rgba[idx + 0] = 255;
-                            rgba[idx + 1] = 255;
-                            rgba[idx + 2] = 255;
-                            rgba[idx + 3] = std::max(rgba[idx + 3], a);
+                            // Premultiplied alpha (a, a, a, a) matching Android ARGB_4444/ARGB_8888 + GLUtils.texImage2D.
+                            // RR3 blends GlyphVector with GL_ONE, GL_ONE_MINUS_SRC_ALPHA; straight (255,255,255,a)
+                            // produces bright white pixelated halos on anti-aliased text and r3_decals.ttf icons.
+                            uint8_t na = std::max(rgba[idx + 3], a);
+                            rgba[idx + 0] = na;
+                            rgba[idx + 1] = na;
+                            rgba[idx + 2] = na;
+                            rgba[idx + 3] = na;
                         }
                     }
                 }
