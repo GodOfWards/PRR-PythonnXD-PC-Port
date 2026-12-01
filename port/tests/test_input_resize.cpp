@@ -641,13 +641,52 @@ void TestConfigQualityVerboseAndDistTools() {
         CHECK(uc2.auto_check_updates && uc2.auto_install_updates &&
               uc2.skipped_update_version == "1.1.0" && uc2.online_mode);
 
-        // Verify patched Project Resurrection APK (rr3-b62.apk) is recognized as compatible v14.0.1!
+        // Verify patched Project Resurrection APK (rr3-b62.apk) is recognized version-independently
+        // and allows launching without a separate readonly com.ea.games.r3_row data folder!
         const fs::path prr_apk = R"(d:\Real Racing 3\rr3-b62.apk)";
         if (fs::is_regular_file(prr_apk, ec)) {
-            const fs::path prr_dir = tmp / "prr_libs";
+            const fs::path prr_dir = tmp / "prr_work" / "work_bins" / "lib" / "arm64-v8a";
             std::string pmsg;
             CHECK(ExtractArm64LibsFromApk(prr_apk, prr_dir, pmsg));
             CHECK(IsCompatibleRr3_14_0_1So(prr_dir / "libRealRacing3.so"));
+            CHECK(IsProjectResurrectionSo(prr_dir / "libRealRacing3.so"));
+            CHECK(pmsg.find("Project Resurrection") != std::string::npos);
+
+            PcConfig prr_cfg;
+            prr_cfg.work_bins_dir = prr_dir.string();
+            prr_cfg.userdata_dir = (tmp / "prr_work" / "userdata").string();
+            prr_cfg.readonly_files_dir = (tmp / "nonexistent_data").string();
+            GameDataStatus prr_st = CheckGameDataStatus(prr_cfg);
+            CHECK(prr_st.has_libs && prr_st.is_project_resurrection && !prr_st.has_depot && prr_st.CanLaunch());
+
+            // ClearPortRuntimeFolders deletes top-level work_bins and userdata cleanly
+            fs::create_directories(fs::path(prr_cfg.userdata_dir) / "doc", ec);
+            std::string cmsg;
+            CHECK(ClearPortRuntimeFolders(prr_cfg.userdata_dir, prr_cfg.work_bins_dir, prr_cfg.readonly_files_dir, cmsg));
+            CHECK(!fs::exists(prr_cfg.userdata_dir, ec));
+            CHECK(!fs::exists(tmp / "prr_work" / "work_bins", ec));
+        }
+
+        // Verify EnsureDepotOverlayConsistent clears stale mismatched userdata/.depot cache while keeping doc/ saves
+        {
+            const fs::path ro_v7 = tmp / "ro_v7";
+            const fs::path ud_ov = tmp / "ud_ov";
+            fs::create_directories(ro_v7 / ".depot", ec);
+            fs::create_directories(ud_ov / ".depot", ec);
+            fs::create_directories(ud_ov / "doc", ec);
+            auto write_cache = [](const fs::path& p, const char* build) {
+                std::ofstream f(p, std::ios::binary);
+                const uint8_t hdr[8] = {0x9d, 0xf3, 0xf6, 0xa4, 0x04, 0x00, 0x00, 0x00};
+                f.write(reinterpret_cast<const char*>(hdr), 8);
+                f << build << "\n/0.dat\tdeadbeef\n";
+            };
+            write_cache(ro_v7 / ".depot" / "asset_list_base.txtCache.txt", "5452");
+            write_cache(ud_ov / ".depot" / "asset_list_base.txtCache.txt", "140100");
+            { std::ofstream sv(ud_ov / "doc" / "character.2.dat"); sv << "KEEP"; }
+            std::string dmsg;
+            CHECK(EnsureDepotOverlayConsistent(ro_v7, ud_ov, dmsg));
+            CHECK(!fs::exists(ud_ov / ".depot" / "asset_list_base.txtCache.txt", ec));
+            CHECK(fs::is_regular_file(ud_ov / "doc" / "character.2.dat", ec));
         }
     }
 

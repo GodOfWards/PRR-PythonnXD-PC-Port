@@ -34,10 +34,20 @@ uint64_t AllocCode(const std::vector<uint32_t>& insns) {
 
 void TestVfsReadOnlyIsolation() {
     auto tmp_ud = std::filesystem::temp_directory_path() / "rr3_test_vfs_ud";
+    auto tmp_ro = std::filesystem::temp_directory_path() / "rr3_test_vfs_ro";
     std::filesystem::remove_all(tmp_ud);
+    std::filesystem::remove_all(tmp_ro);
+
+    std::filesystem::path ro = R"(d:\Real Racing 3\com.ea.games.r3_row\files)";
+    const bool use_tmp_ro = !std::filesystem::is_directory(ro / ".depot");
+    if (use_tmp_ro) {
+        std::filesystem::create_directories(tmp_ro / ".depot" / "Shaders");
+        std::ofstream sf(tmp_ro / ".depot" / "Shaders" / "2dimage.vsh", std::ios::binary);
+        sf << std::string(342, 'x');
+        ro = tmp_ro;
+    }
 
     LayeredVfs vfs;
-    const std::filesystem::path ro = R"(d:\Real Racing 3\com.ea.games.r3_row\files)";
     vfs.Initialize(ro, tmp_ud);
 
     // Reading existing asset resolves to read-only .depot or apk/res
@@ -61,6 +71,7 @@ void TestVfsReadOnlyIsolation() {
     CHECK(vfs.ResolveRead("/storage/rr3/doc/test_write.tmp") == wpath);
 
     std::filesystem::remove_all(tmp_ud);
+    if (use_tmp_ro) std::filesystem::remove_all(tmp_ro);
     std::printf("  [PASS] test_vfs_read_only_isolation\n");
 }
 
@@ -70,9 +81,19 @@ void TestAapcs64FormattingAndStat() {
     static_assert(offsetof(BionicStat64, st_size) == 0x30);
 
     auto tmp_ud = std::filesystem::temp_directory_path() / "rr3_test_fmt_ud";
+    auto tmp_ro = std::filesystem::temp_directory_path() / "rr3_test_fmt_ro";
     std::filesystem::remove_all(tmp_ud);
+    std::filesystem::remove_all(tmp_ro);
+    std::filesystem::path ro = R"(d:\Real Racing 3\com.ea.games.r3_row\files)";
+    const bool use_tmp_ro = !std::filesystem::is_directory(ro / ".depot");
+    if (use_tmp_ro) {
+        std::filesystem::create_directories(tmp_ro / ".depot" / "Shaders");
+        std::ofstream sf(tmp_ro / ".depot" / "Shaders" / "2dimage.vsh", std::ios::binary);
+        sf << std::string(342, 'x');
+        ro = tmp_ro;
+    }
     LayeredVfs vfs;
-    vfs.Initialize(R"(d:\Real Racing 3\com.ea.games.r3_row\files)", tmp_ud);
+    vfs.Initialize(ro, tmp_ud);
 
     CpuRuntime cpu;
     ElfLoader loader(cpu);
@@ -106,6 +127,7 @@ void TestAapcs64FormattingAndStat() {
     CHECK((st.st_mode & 0170000) == 0100000); // S_IFREG
 
     std::filesystem::remove_all(tmp_ud);
+    if (use_tmp_ro) std::filesystem::remove_all(tmp_ro);
     std::printf("  [PASS] test_aapcs64_vsnprintf_and_stat (out='%s', st_size=%lld)\n",
                 out_buf, static_cast<long long>(st.st_size));
 }

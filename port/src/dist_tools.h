@@ -53,21 +53,39 @@ bool EnsureApkResExtracted(const std::filesystem::path& apk_path,
                            const std::filesystem::path& userdata_dir,
                            std::string& out_status);
 
+// Clears stale userdata/.depot cache files when the user switches to a different readonly data folder
+// or RR3 build (never touches userdata/doc saves, and preserves userdata/.depot when no readonly .depot exists).
+bool EnsureDepotOverlayConsistent(const std::filesystem::path& readonly_files_dir,
+                                  const std::filesystem::path& userdata_dir,
+                                  std::string& out_status);
+
+// Deletes the runtime userdata and work_bins folders safely (refuses to touch readonly_files_dir or root paths).
+bool ClearPortRuntimeFolders(const std::filesystem::path& userdata_dir,
+                             const std::filesystem::path& work_bins_dir,
+                             const std::filesystem::path& readonly_files_dir,
+                             std::string& out_status);
+
 struct GameDataStatus {
     bool has_libs = false;
     bool hash_matches = false;
     bool is_patched_14_0_1 = false;
+    bool is_project_resurrection = false;
     bool has_depot = false;
     bool has_save_data = false;
     size_t save_file_count = 0;
     DepotProfile depot_profile{};
     std::string rr3_sha256;
     std::string summary;
+
+    bool CanLaunch() const { return has_libs && (has_depot || is_project_resurrection); }
 };
 
 // Returns true if path is a stock OR binary-patched RR3 v14.0.1 libRealRacing3.so
 // (matching exact v14.0.1 ELF layout and all 5 PC patch instruction signatures, e.g. Project Resurrection).
 bool IsCompatibleRr3_14_0_1So(const std::filesystem::path& so_path);
+
+// Version-independent detection of Project Resurrection builds via embedded strings in libRealRacing3.so.
+bool IsProjectResurrectionSo(const std::filesystem::path& so_path);
 
 // Computes lowercase hex SHA-256 of a file using Windows BCrypt. Returns empty string on error.
 std::string ComputeFileSha256Hex(const std::filesystem::path& path);

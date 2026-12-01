@@ -234,50 +234,65 @@ const char* DepotGuiTierToDirName(DepotGuiTier tier) {
     return "auto";
 }
 
+std::string ReadDepotCacheBuildId(const std::filesystem::path& root) {
+    if (root.empty()) return {};
+    std::error_code ec;
+    const auto cache_file = root / ".depot" / "asset_list_base.txtCache.txt";
+    if (!std::filesystem::is_regular_file(cache_file, ec)) return {};
+    std::ifstream cf(cache_file, std::ios::binary);
+    uint8_t hdr[64]{};
+    cf.read(reinterpret_cast<char*>(hdr), sizeof(hdr));
+    std::streamsize got = cf.gcount();
+    if (got >= 10 && ReadLe32(hdr) == 0xa4f6f39du) {
+        std::string bid;
+        for (std::streamsize i = 8; i < got; ++i) {
+            char ch = static_cast<char>(hdr[i]);
+            if (ch == '\r' || ch == '\n') break;
+            if (ch >= 32 && ch < 127) bid.push_back(ch);
+        }
+        return bid;
+    }
+    return {};
+}
+
 DepotProfile DetectDepotProfile(const std::filesystem::path& readonly_files_dir,
                                 const std::filesystem::path& userdata_dir) {
     DepotProfile p;
     std::error_code ec;
-    const auto depot = readonly_files_dir / ".depot";
+    const auto ro_depot = readonly_files_dir.empty() ? std::filesystem::path() : (readonly_files_dir / ".depot");
+    const auto ud_depot = userdata_dir.empty() ? std::filesystem::path() : (userdata_dir / ".depot");
+    const bool has_ro_depot = !ro_depot.empty() && std::filesystem::is_directory(ro_depot, ec);
+    const bool has_ud_depot = !ud_depot.empty() && std::filesystem::is_directory(ud_depot, ec);
+    const auto depot = has_ro_depot ? ro_depot : ud_depot;
 
     p.has_apk_res =
-        std::filesystem::is_regular_file(readonly_files_dir / "apk" / "res" / "asset_list_base.txt", ec) ||
+        (!readonly_files_dir.empty() &&
+         std::filesystem::is_regular_file(readonly_files_dir / "apk" / "res" / "asset_list_base.txt", ec)) ||
         (!userdata_dir.empty() &&
          std::filesystem::is_regular_file(userdata_dir / "apk" / "res" / "asset_list_base.txt", ec));
 
     // Read build number from asset_list_base.txtCache.txt (8-byte header 0xa4f6f39d + version, then ASCII build line)
     for (const auto& root : {userdata_dir, readonly_files_dir}) {
-        if (root.empty()) continue;
-        const auto cache_file = root / ".depot" / "asset_list_base.txtCache.txt";
-        if (std::filesystem::is_regular_file(cache_file, ec)) {
-            std::ifstream cf(cache_file, std::ios::binary);
-            uint8_t hdr[64]{};
-            cf.read(reinterpret_cast<char*>(hdr), sizeof(hdr));
-            std::streamsize got = cf.gcount();
-            if (got >= 10 && ReadLe32(hdr) == 0xa4f6f39du) {
-                std::string bid;
-                for (std::streamsize i = 8; i < got; ++i) {
-                    char ch = static_cast<char>(hdr[i]);
-                    if (ch == '\r' || ch == '\n') break;
-                    if (ch >= 32 && ch < 127) bid.push_back(ch);
-                }
-                p.cache_build_id = bid;
-            }
+        std::string bid = ReadDepotCacheBuildId(root);
+        if (!bid.empty()) {
+            p.cache_build_id = std::move(bid);
             break;
         }
     }
 
-    if (!std::filesystem::is_directory(depot, ec)) {
+    if (!has_ro_depot && !has_ud_depot) {
         return p;
     }
 
     // 1. Detect installed gui_assets resolution tier (2048x1536 vs 960x640 vs 480x320)
-    const auto gui_root = depot / "gui_assets";
-    p.gui_2048_count = CountRegularFilesCapped(gui_root / "2048x1536", 500);
-    p.gui_960_count  = CountRegularFilesCapped(gui_root / "960x640", 500);
-    p.gui_480_count  = CountRegularFilesCapped(gui_root / "480x320", 500);
-    if (!userdata_dir.empty()) {
-        const auto ud_gui = userdata_dir / ".depot" / "gui_assets";
+    if (has_ro_depot) {
+        const auto gui_root = ro_depot / "gui_assets";
+        p.gui_2048_count = CountRegularFilesCapped(gui_root / "2048x1536", 500);
+        p.gui_960_count  = CountRegularFilesCapped(gui_root / "960x640", 500);
+        p.gui_480_count  = CountRegularFilesCapped(gui_root / "480x320", 500);
+    }
+    if (has_ud_depot) {
+        const auto ud_gui = ud_depot / "gui_assets";
         p.gui_2048_count += CountRegularFilesCapped(ud_gui / "2048x1536", 500);
         p.gui_960_count  += CountRegularFilesCapped(ud_gui / "960x640", 500);
         p.gui_480_count  += CountRegularFilesCapped(ud_gui / "480x320", 500);
@@ -360,6 +375,7 @@ bool EnsureApkResExtracted(const std::filesystem::path& apk_path,
     }
 
     const bool has_ro_res =
+        !readonly_files_dir.empty() &&
         std::filesystem::is_regular_file(readonly_files_dir / "apk" / "res" / "asset_list_base.txt", ec);
     // If readonly_files_dir already contains apk/res/ AND matches the same RR3 generation (v14.0.1
     // stock or compatible modded build), prefer it so mixing a v14.0.1/PRR APK with stock EA data
@@ -555,6 +571,128 @@ bool EnsureApkResExtracted(const std::filesystem::path& apk_path,
     return true;
 }
 
+bool EnsureDepotOverlayConsistent(const std::filesystem::path& readonly_files_dir,
+                                  const std::filesystem::path& userdata_dir,
+                                  std::string& out_status) {
+    out_status.clear();
+    if (userdata_dir.empty()) return true;
+    std::error_code ec;
+    const auto ud_depot = userdata_dir / ".depot";
+    const bool has_ro_depot =
+        !readonly_files_dir.empty() && std::filesystem::is_directory(readonly_files_dir / ".depot", ec);
+    if (!has_ro_depot) {
+        // Online-only mode (e.g. Project Resurrection without a separate data folder): keep userdata/.depot intact.
+        std::filesystem::create_directories(ud_depot, ec);
+        out_status = "Using writable userdata/.depot for online asset downloads.";
+        return true;
+    }
+
+    const auto stamp_path = ud_depot / ".depot_source.txt";
+    const auto canon_ro = std::filesystem::weakly_canonical(readonly_files_dir, ec);
+    const std::string ro_sig = (canon_ro.empty() ? readonly_files_dir : canon_ro).string();
+    const std::string ro_build = ReadDepotCacheBuildId(readonly_files_dir);
+    const std::string ud_build = ReadDepotCacheBuildId(userdata_dir);
+
+    std::string saved_sig;
+    if (std::filesystem::is_regular_file(stamp_path, ec)) {
+        std::ifstream sf(stamp_path);
+        std::getline(sf, saved_sig);
+    }
+
+    const bool build_mismatch = !ro_build.empty() && !ud_build.empty() && (ro_build != ud_build);
+    const bool source_changed = !saved_sig.empty() && (_stricmp(saved_sig.c_str(), ro_sig.c_str()) != 0);
+    const bool legacy_stale_cache =
+        saved_sig.empty() && !ro_build.empty() &&
+        std::filesystem::is_regular_file(ud_depot / "asset_list_base.txtCache.txt", ec) &&
+        (ud_build != ro_build);
+
+    if (build_mismatch || source_changed || legacy_stale_cache) {
+        std::filesystem::remove_all(ud_depot, ec);
+        std::filesystem::create_directories(ud_depot, ec);
+        std::ofstream sf(stamp_path, std::ios::trunc);
+        if (sf.is_open()) sf << ro_sig << "\n";
+        out_status = "Cleared stale userdata/.depot cache from previous RR3 data/version (saves preserved).";
+        return true;
+    }
+
+    std::filesystem::create_directories(ud_depot, ec);
+    if (saved_sig.empty()) {
+        std::ofstream sf(stamp_path, std::ios::trunc);
+        if (sf.is_open()) sf << ro_sig << "\n";
+    }
+    return true;
+}
+
+bool ClearPortRuntimeFolders(const std::filesystem::path& userdata_dir,
+                             const std::filesystem::path& work_bins_dir,
+                             const std::filesystem::path& readonly_files_dir,
+                             std::string& out_status) {
+    std::error_code ec;
+    const auto ro_canon = readonly_files_dir.empty()
+                              ? std::filesystem::path()
+                              : std::filesystem::weakly_canonical(readonly_files_dir, ec);
+
+    auto is_safe_target = [&](const std::filesystem::path& p) -> bool {
+        if (p.empty()) return false;
+        std::error_code lec;
+        auto c = std::filesystem::weakly_canonical(p, lec);
+        if (c.empty()) c = p.lexically_normal();
+        if (c == c.root_path() || c.filename().empty()) return false;
+        if (!ro_canon.empty() && _wcsicmp(c.c_str(), ro_canon.c_str()) == 0) return false;
+        return true;
+    };
+
+    int removed = 0;
+    std::vector<std::string> errors;
+    auto remove_dir = [&](const std::filesystem::path& p, const char* label) {
+        if (p.empty()) return;
+        std::error_code lec;
+        if (!std::filesystem::exists(p, lec)) return;
+        if (!is_safe_target(p)) {
+            errors.push_back(std::string("Refused unsafe ") + label + " path: " + p.string());
+            return;
+        }
+        std::filesystem::remove_all(p, lec);
+        if (lec) {
+            errors.push_back(std::string("Could not remove ") + label + ": " + lec.message());
+        } else {
+            ++removed;
+        }
+    };
+
+    // If work_bins_dir points to .../work_bins/lib/arm64-v8a, delete the top-level work_bins folder cleanly.
+    std::filesystem::path wb_root = work_bins_dir;
+    if (!wb_root.empty()) {
+        std::filesystem::path cur = wb_root.lexically_normal();
+        for (int i = 0; i < 3 && cur.has_parent_path(); ++i) {
+            if (_wcsicmp(cur.filename().c_str(), L"work_bins") == 0) {
+                wb_root = cur;
+                break;
+            }
+            cur = cur.parent_path();
+        }
+    }
+
+    remove_dir(userdata_dir, "userdata");
+    remove_dir(wb_root, "work_bins");
+
+    if (!errors.empty()) {
+        std::ostringstream oss;
+        for (size_t i = 0; i < errors.size(); ++i) {
+            if (i > 0) oss << "\n";
+            oss << errors[i];
+        }
+        out_status = oss.str();
+        return false;
+    }
+    if (removed == 0) {
+        out_status = "userdata and work_bins folders are already absent.";
+        return true;
+    }
+    out_status = "Deleted userdata and work_bins folders cleanly.";
+    return true;
+}
+
 std::string ComputeFileSha256Hex(const std::filesystem::path& path) {
     std::ifstream in(path, std::ios::binary);
     if (!in.is_open()) return {};
@@ -668,6 +806,43 @@ bool IsCompatibleRr3_14_0_1So(const std::filesystem::path& so_path) {
     return true;
 }
 
+bool IsProjectResurrectionSo(const std::filesystem::path& so_path) {
+    std::ifstream in(so_path, std::ios::binary);
+    if (!in.is_open()) return false;
+
+    static constexpr const char* kMarkers[] = {
+        "project resurrection",
+        "project-resurrection",
+        "prr website",
+        "prr|offline",
+        "prr|log",
+    };
+    constexpr size_t kChunk = 1024 * 1024;
+    constexpr size_t kOverlap = 64;
+    std::string buf(kOverlap + kChunk, '\0');
+    size_t carry = 0;
+
+    while (in.good()) {
+        in.read(buf.data() + carry, static_cast<std::streamsize>(kChunk));
+        const size_t got = static_cast<size_t>(in.gcount());
+        if (got == 0) break;
+        const size_t total = carry + got;
+        for (size_t i = carry; i < total; ++i) {
+            unsigned char c = static_cast<unsigned char>(buf[i]);
+            if (c >= 'A' && c <= 'Z') buf[i] = static_cast<char>(c + ('a' - 'A'));
+        }
+        std::string_view view(buf.data(), total);
+        for (const char* marker : kMarkers) {
+            if (view.find(marker) != std::string_view::npos) {
+                return true;
+            }
+        }
+        carry = std::min(kOverlap, total);
+        std::memmove(buf.data(), buf.data() + total - carry, carry);
+    }
+    return false;
+}
+
 GameDataStatus CheckGameDataStatus(const PcConfig& cfg) {
     GameDataStatus st;
     std::error_code ec;
@@ -683,11 +858,12 @@ GameDataStatus CheckGameDataStatus(const PcConfig& cfg) {
         st.rr3_sha256 = ComputeFileSha256Hex(p_rr3);
         st.hash_matches = (st.rr3_sha256 == kExpectedRr3SoSha256);
         st.is_patched_14_0_1 = !st.hash_matches && IsCompatibleRr3_14_0_1So(p_rr3);
+        st.is_project_resurrection = !st.hash_matches && IsProjectResurrectionSo(p_rr3);
     }
 
     const std::filesystem::path ro(cfg.readonly_files_dir);
-    st.has_depot = std::filesystem::is_directory(ro / ".depot", ec);
-    if (st.has_depot) {
+    st.has_depot = !cfg.readonly_files_dir.empty() && std::filesystem::is_directory(ro / ".depot", ec);
+    if (st.has_depot || st.is_project_resurrection) {
         st.depot_profile = DetectDepotProfile(ro, std::filesystem::path(cfg.userdata_dir));
     }
 
@@ -697,14 +873,19 @@ GameDataStatus CheckGameDataStatus(const PcConfig& cfg) {
     st.has_save_data = (st.save_file_count > 0);
 
     std::ostringstream oss;
-    if (st.has_libs && st.has_depot) {
-        const char* build_tag = st.hash_matches ? "RR3 v14.0.1"
-                                                : (st.is_patched_14_0_1 ? "RR3 v14.0.1 modded" : "RR3 custom version");
+    if (st.has_libs && st.is_project_resurrection && !st.has_depot) {
+        oss << "Ready to play (Project Resurrection · downloads assets online)";
+    } else if (st.has_libs && st.has_depot) {
+        const char* build_tag = st.is_project_resurrection
+                                    ? "Project Resurrection"
+                                    : (st.hash_matches
+                                           ? "RR3 v14.0.1"
+                                           : (st.is_patched_14_0_1 ? "RR3 v14.0.1 modded" : "RR3 custom version"));
         oss << "Ready to play (" << build_tag
             << " · " << DepotGpuFormatToString(st.depot_profile.gpu_format)
             << " · UI " << DepotGuiTierToDirName(st.depot_profile.gui_tier) << ")";
     } else if (!st.has_libs && !st.has_depot) {
-        oss << "Setup required: select your Real Racing 3 APK to extract libraries and select com.ea.games.r3_row data folder.";
+        oss << "Setup required: extract your Real Racing 3 APK (and select com.ea.games.r3_row unless using Project Resurrection).";
     } else if (!st.has_libs) {
         oss << "Missing ARM64 libraries: browse for Real Racing 3 APK and click Extract.";
     } else {
@@ -865,17 +1046,22 @@ bool ExtractArm64LibsFromApk(const std::filesystem::path& apk_path,
         return false;
     }
 
-    const std::string sha = ComputeFileSha256Hex(out_arm64_dir / "libRealRacing3.so");
+    const auto p_rr3 = out_arm64_dir / "libRealRacing3.so";
+    const std::string sha = ComputeFileSha256Hex(p_rr3);
+    const bool is_prr = (sha != kExpectedRr3SoSha256) && IsProjectResurrectionSo(p_rr3);
     if (sha == kExpectedRr3SoSha256) {
         out_status = "Extracted " + std::to_string(extracted.size()) +
-                     " ARM64 libraries. Verified RR3 v14.0.1 SHA-256 (" + sha.substr(0, 12) + "...).";
-    } else if (IsCompatibleRr3_14_0_1So(out_arm64_dir / "libRealRacing3.so")) {
+                     " ARM64 libraries (RR3 v14.0.1).";
+    } else if (is_prr) {
         out_status = "Extracted " + std::to_string(extracted.size()) +
-                     " ARM64 libraries. Detected compatible patched RR3 v14.0.1 build (" + sha.substr(0, 12) + "...).";
+                     " ARM64 libraries (Project Resurrection detected).\n"
+                     "No separate game data folder is required — assets can download automatically in Online mode.";
+    } else if (IsCompatibleRr3_14_0_1So(p_rr3)) {
+        out_status = "Extracted " + std::to_string(extracted.size()) +
+                     " ARM64 libraries (modded RR3 v14.0.1 build).";
     } else {
         out_status = "Extracted " + std::to_string(extracted.size()) +
-                     " ARM64 libraries, but libRealRacing3.so SHA-256 (" + sha.substr(0, 12) +
-                     "...) does not match tested v14.0.1.";
+                     " ARM64 libraries (custom/other RR3 version).";
     }
     return true;
 }

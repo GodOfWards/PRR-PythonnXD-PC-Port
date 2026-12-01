@@ -268,6 +268,7 @@ enum class HitKind {
     BtnBrowseApk,
     BtnExtractApk,
     BtnBrowseData,
+    BtnClearData,
     BtnImportSave,
     BtnExportSave,
     BtnOpenSaveDir,
@@ -1629,8 +1630,7 @@ public:
         try { cfg.steer_return_rate = std::clamp(std::stof(read_str(ed_return)), 0.5f, 30.0f); } catch (...) {}
 
         cfg.apk_path = read_str(ed_apk);
-        std::string dd = read_str(ed_data);
-        if (!dd.empty()) cfg.readonly_files_dir = dd;
+        cfg.readonly_files_dir = read_str(ed_data);
 
         cfg.key_back = cfg.key_pause;
         cfg.high_quality_preset = (cfg.quality_preset == QualityPreset::Ultra);
@@ -2025,7 +2025,7 @@ public:
         }
 
         // ---- Action Rail (Default: sidebar bottom-left; Alternate theme: right footer + dedicated bottom-left art) ----
-        const bool ready = data_status.has_libs && data_status.has_depot;
+        const bool ready = data_status.CanLaunch();
         if (!IsAltTheme()) {
             if (latest_release.update_available) {
                 std::wstring up_lbl = L"Update v" + Utf8ToWide(latest_release.latest_version);
@@ -2217,7 +2217,8 @@ public:
             Gdiplus::SolidBrush dot(ToGdip(pal.alt ? (ready ? kAltCrimson : kAltNavy) : (ready ? kColGreen : kColAmber)));
             g.FillEllipse(&dot, Sf(static_cast<float>(kContentX + 18)), Sf(244.0f), Sf(7.0f), Sf(7.0f));
             std::wstring st_main = Utf8ToWide(data_status.summary);
-            draw_txt(kContentX + 34, 226, kContentW - 50, 44, st_main.c_str(), f_sub, ready ? br_card_txt : br_card_sub);
+            draw_txt(kContentX + 34, 226, kContentW - 156, 44, st_main.c_str(), f_sub, ready ? br_card_txt : br_card_sub);
+            DrawButton(g, f_sub, 656, 234, 100, 28, L"Clear data", HitKind::BtnClearData);
 
             // Section: Save data (y=298..452)
             draw_txt(kContentX, 296, 160, 20, L"Save data", f_sub_semi, pal.alt ? br_text : br_sec);
@@ -2454,6 +2455,8 @@ public:
                 std::string st;
                 bool ok = ExtractArm64LibsFromApk(cfg.apk_path, cfg.work_bins_dir, st);
                 if (ok) {
+                    std::string dep_st;
+                    EnsureDepotOverlayConsistent(cfg.readonly_files_dir, cfg.userdata_dir, dep_st);
                     std::string res_st;
                     if (EnsureApkResExtracted(cfg.apk_path, cfg.readonly_files_dir, cfg.userdata_dir, res_st)) {
                         st += "\n" + res_st;
@@ -2461,11 +2464,13 @@ public:
                 }
                 data_status = CheckGameDataStatus(cfg);
                 if (ok) {
-                    if (data_status.is_patched_14_0_1 && !cfg.online_mode) {
+                    if ((data_status.is_project_resurrection || data_status.is_patched_14_0_1) && !cfg.online_mode) {
                         cfg.online_mode = true;
                         sp_online_mode.target = 1.0f;
-                        st += "\nOnline mode enabled automatically for patched build.";
+                        st += "\nOnline mode enabled automatically.";
                     }
+                    st += "\n\nTip: If you are switching RR3 versions or want a fresh start, "
+                          "use \"Clear data\" in Files & saves to delete userdata and work_bins.";
                     SaveConfig(config_path, cfg);
                     SetToast(L"Libraries verified", kColGreen);
                     MessageBoxW(hwnd, Utf8ToWide(st).c_str(), L"Extraction complete", MB_OK | MB_ICONINFORMATION);
@@ -2491,6 +2496,37 @@ public:
                         SetToast(L".depot folder not found", kColRed);
                         MessageBoxW(hwnd, Utf8ToWide(st).c_str(), L"Data folder", MB_OK | MB_ICONWARNING);
                     }
+                }
+                break;
+            }
+            case HitKind::BtnClearData: {
+                ReadEditsToConfig();
+                std::filesystem::path wb_disp = cfg.work_bins_dir;
+                {
+                    std::filesystem::path cur = wb_disp.lexically_normal();
+                    for (int i = 0; i < 3 && cur.has_parent_path(); ++i) {
+                        if (_wcsicmp(cur.filename().c_str(), L"work_bins") == 0) {
+                            wb_disp = cur;
+                            break;
+                        }
+                        cur = cur.parent_path();
+                    }
+                }
+                std::wstring msg =
+                    L"Delete these runtime folders?\n\n"
+                    L"• userdata (saves, cache, unpacked APK resources):\n  " + Utf8ToWide(cfg.userdata_dir) + L"\n\n"
+                    L"• work_bins (extracted ARM64 libraries):\n  " + wb_disp.wstring() + L"\n\n"
+                    L"Export your save first if you want to keep your progress.";
+                int ans = MessageBoxW(hwnd, msg.c_str(), L"Delete userdata & work_bins",
+                                      MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2);
+                if (ans == IDYES) {
+                    std::string st;
+                    bool ok = ClearPortRuntimeFolders(cfg.userdata_dir, cfg.work_bins_dir, cfg.readonly_files_dir, st);
+                    data_status = CheckGameDataStatus(cfg);
+                    SetToast(ok ? L"Deleted userdata & work_bins" : L"Delete failed", ok ? kColGreen : kColRed);
+                    MessageBoxW(hwnd, Utf8ToWide(st).c_str(), ok ? L"Folders deleted" : L"Delete failed",
+                                MB_OK | (ok ? MB_ICONINFORMATION : MB_ICONERROR));
+                    InvalidateRect(hwnd, nullptr, FALSE);
                 }
                 break;
             }
@@ -2588,13 +2624,17 @@ public:
                 ReadEditsToConfig();
                 SaveConfig(config_path, cfg);
                 data_status = CheckGameDataStatus(cfg);
-                if (!data_status.has_libs || !data_status.has_depot) {
+                if (!data_status.CanLaunch()) {
                     active_tab = 3;
                     sp_nav_y.target = 3.0f;
                     UpdateTabVisibility();
                     StartAnimTimer();
                     SetToast(L"Add Android game files first", kColAmber);
                     break;
+                }
+                if (data_status.is_project_resurrection && !data_status.has_depot && !cfg.online_mode) {
+                    cfg.online_mode = true;
+                    SaveConfig(config_path, cfg);
                 }
                 launch_requested = true;
                 DestroyWindow(hwnd);

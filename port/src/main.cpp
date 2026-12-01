@@ -356,7 +356,7 @@ int main(int argc, char** argv) {
         }
     } else {
         GameDataStatus data_st = CheckGameDataStatus(cfg);
-        if (!data_st.has_libs || !data_st.has_depot) {
+        if (!data_st.CanLaunch()) {
             std::fprintf(stderr, "[RR3] %s\n", data_st.summary.c_str());
             if (max_frames < 0 && max_seconds < 0.0) {
                 LauncherOptions opts;
@@ -368,6 +368,14 @@ int main(int argc, char** argv) {
             } else {
                 return 1;
             }
+        }
+    }
+
+    {
+        GameDataStatus launch_st = CheckGameDataStatus(cfg);
+        if (launch_st.is_project_resurrection && !launch_st.has_depot && !cli_has_online && !cfg.online_mode) {
+            cfg.online_mode = true;
+            std::fprintf(stdout, "[RR3] Project Resurrection detected with no local .depot — enabling Online mode.\n");
         }
     }
 
@@ -552,6 +560,14 @@ int main(int argc, char** argv) {
     int fixed_render_h = std::max(360, native_disp.h);
 
     // ---- Core subsystems ----
+    // Prevent stale userdata/.depot caches from shadowing a newly selected RR3 version/data folder
+    {
+        std::string dep_st;
+        EnsureDepotOverlayConsistent(cfg.readonly_files_dir, cfg.userdata_dir, dep_st);
+        if (!dep_st.empty()) {
+            std::fprintf(stdout, "[RR3] %s\n", dep_st.c_str());
+        }
+    }
     // Ensure Android APK res/ (shaders, asset lists, core gui) exists in readonly or userdata overlay
     {
         std::string apk_res_status;
