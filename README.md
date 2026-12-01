@@ -12,6 +12,9 @@ A native Windows x64 port of Real Racing 3 (Android). It runs offline through Di
 > [!WARNING]
 > This repo and its releases do not include any EA or Firemonkeys game files. You need to provide your own Real Racing 3 APK and `com.ea.games.r3_row` data folder.
 
+> [!IMPORTANT]
+> Delete `userdata` and `work_bins` when switching to other version, also back up your data when deleting those folders.
+
 ## Support this project by giving the repo a star!
 
 Support the project by giving the repo a star to get recognition, also share this project to everyone who's interested in Real Racing 3!
