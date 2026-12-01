@@ -799,7 +799,6 @@ int main(int argc, char** argv) {
     if (cfg.discord_rpc) {
         DiscordActivity act_rpc;
         act_rpc.details = "Real Racing 3 PC Port by paithon_xd";
-        act_rpc.state = cfg.online_mode ? "Racing Online" : "Racing on PC";
         act_rpc.large_image = kDefaultDiscordIconUrl;
         act_rpc.large_text = "Real Racing 3 PC Port by paithon_xd";
         act_rpc.button_label = "GitHub Repo";
