@@ -81,8 +81,11 @@ void TestKeyboardSmoothSteeringRamp() {
 
         struct BtnCall { int32_t dev; uint32_t pressed; int32_t ord; };
         std::vector<BtnCall> calls;
+        int disc_calls = 0;
         loader.RegisterHostFunction("Java_com_firemint_realracing_ControllerManager_ControllerConnectedJNI",
                                     [](CpuContext&) {});
+        loader.RegisterHostFunction("Java_com_firemint_realracing_ControllerManager_ControllerDisconnectedJNI",
+                                    [&disc_calls](CpuContext&) { ++disc_calls; });
         loader.RegisterHostFunction("Java_com_firemint_realracing_ControllerManager_SetJoystickValueJNI",
                                     [](CpuContext&) {});
         loader.RegisterHostFunction("Java_com_firemint_realracing_ControllerManager_SetButtonValueJNI",
@@ -93,9 +96,13 @@ void TestKeyboardSmoothSteeringRamp() {
                                     });
         PcInput kb;
         kb.Init(cfg);
+        // Must NOT announce virtual keyboard controller before any driving key is pressed
+        kb.DispatchToGuest(cpu, loader, jvm, 0);
+        CHECK(!kb.HasAnyControllerAnnounced());
         kb.SetKeyState(SDLK_c, true); // Camera -> Rr3Button::Y (ordinal 3)
         kb.UpdateFrame(0.016f);
         kb.DispatchToGuest(cpu, loader, jvm, 0);
+        CHECK(kb.HasAnyControllerAnnounced());
         CHECK(calls.size() == 1);
         CHECK(calls[0].dev == PcInput::kKeyboardDeviceId);
         CHECK(calls[0].pressed == 1u);
@@ -104,6 +111,10 @@ void TestKeyboardSmoothSteeringRamp() {
         kb.ResetAllInputs();
         kb.DispatchToGuest(cpu, loader, jvm, 0);
         CHECK(calls.size() == 2 && calls[1].pressed == 0u && calls[1].ord == static_cast<int32_t>(Rr3Button::Y));
+        // Mouse click in menu disconnects virtual keyboard controller cleanly when no pad is attached
+        kb.OnMouseClick();
+        kb.DispatchToGuest(cpu, loader, jvm, 0);
+        CHECK(!kb.HasAnyControllerAnnounced() && disc_calls == 1);
     }
 
     // Verify keyboard remapping: Space -> Brake (X + L2 + LTrigger, NOT L1 rear_view),

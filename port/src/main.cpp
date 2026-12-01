@@ -636,6 +636,7 @@ int main(int argc, char** argv) {
     PcInput input;
     input.Init(cfg);
     input.SetBindings(BuildKeyBindings(cfg));
+    firemint.SetControllerConnectedQuery([&input]() { return input.HasAnyControllerAnnounced(); });
 
     const std::filesystem::path bin_dir(cfg.work_bins_dir);
     LoadedModule* mod_cpp = loader.LoadModule(bin_dir / "libc++_shared.so");
@@ -664,14 +665,6 @@ int main(int argc, char** argv) {
         bionic.SetMenuUsleepRange(mod_rr3->load_bias + 0x012af0d0ULL, mod_rr3->load_bias + 0x012af130ULL);
     }
     if (known_rr3_14_0_1) {
-        // Hide the red gamepad pointing glove (party_play/pp_red_cursor.png) when only the
-        // virtual PC Keyboard Controller is connected (count==1). Once a real gamepad plugs in
-        // (count>=2), the glove appears automatically; unplugging hides it again.
-        // 0xdf981c: cmp w0, #1 (0x7100041f) -> cmp w0, #2 (0x7100081f)
-        auto* cursor_cmp = reinterpret_cast<uint32_t*>(mod_rr3->load_bias + 0xdf981cULL);
-        if (*cursor_cmp == 0x7100041fu) {
-            *cursor_cmp = 0x7100081fu;
-        }
         // Enable RR3's built-in Display::SetScreen (0x1476f78) + GuiLayout::SetDimensions (0x11c07a4)
         // on live window aspect-ratio changes so fullscreen buffers & HUD edges resize cleanly with
         // zero black bars! (0x12ae40c: cbnz x8, #0x12ae700 (0xb50017a8) -> nop (0xd503201f))
@@ -749,46 +742,51 @@ int main(int argc, char** argv) {
                  cur_w, cur_h, gles.RenderWidth(), gles.RenderHeight(),
                  cfg.vsync ? "ON" : "OFF", cfg.anisotropy);
 
-    // Match initial boot view dimensions to the installed gui_assets/<W>x<H>/ tier so both
-    // GuiResourceManager (0x10f8cf8) and AssetDownloadService (0xbec830) select the exact GUI pack
-    // present in .depot (prevents StatusIconBar null-texture crash on 2048x1536 packs AND prevents
-    // false "Downloading assets" stalls on any monitor resolution). Promote to render_w x render_h
-    // at frame 12 once initial GUI & asset validation complete.
+    // Match initial boot view dimensions ONLY when the monitor's natural GUI tier is missing from .depot
+    // (e.g. a 2048x1536-only pack on a 1080p/900p screen). When the natural tier IS already installed
+    // (such as full v7.6.0 or multi-tier data packs), boot directly at native render_w x render_h so
+    // UI layout and font sizing stay 1:1 on every RR3 version without post-boot resizing artifacts.
     int boot_w = gles.RenderWidth();
     int boot_h = gles.RenderHeight();
     bool need_post_boot_promote = false;
     {
+        const bool natural_tier_present =
+            (boot_w >= 2048 || boot_h >= 1536)
+                ? (depot_profile.gui_2048_count > 0)
+                : ((boot_w >= 960 || boot_h >= 640) ? (depot_profile.gui_960_count > 0)
+                                                    : (depot_profile.gui_480_count > 0));
+        const bool has_any_gui_tier =
+            (depot_profile.gui_2048_count > 0 || depot_profile.gui_960_count > 0 || depot_profile.gui_480_count > 0);
         const double aspect = static_cast<double>(std::max(1, boot_w)) / std::max(1, boot_h);
-        if (depot_profile.gui_tier == DepotGuiTier::Res2048x1536) {
-            // GuiResourceManager skips 2048x1536 when (2048 > boot_w && 1536 > boot_h).
-            if (boot_w < 2048 && boot_h < 1536) {
-                boot_w = 2048;
-                boot_h = std::max(360, static_cast<int>(std::lround(boot_w / aspect)) & ~1);
-                if (boot_w <= boot_h) boot_w = boot_h + 16;
-                need_post_boot_promote = true;
-            }
-        } else if (depot_profile.gui_tier == DepotGuiTier::Res480x320) {
-            // Skip 960x640 (960 > boot_w && 640 > boot_h) while accepting 480x320.
-            if (boot_w >= 960 || boot_h >= 640) {
-                double s = std::min(958.0 / boot_w, 638.0 / boot_h);
-                boot_w = std::max(480, static_cast<int>(boot_w * s + 0.5) & ~1);
-                boot_h = std::max(320, static_cast<int>(boot_h * s + 0.5) & ~1);
-                if (boot_w <= boot_h) boot_w = boot_h + 16;
-                need_post_boot_promote = true;
-            }
-        } else {
-            // Res960x640 / Auto: skip 2048x1536 (<=1920x1080) and accept 960x640 (>=960px wide).
-            if (boot_w > 1920 || boot_h > 1080) {
-                double s = std::min(1920.0 / boot_w, 1080.0 / boot_h);
-                boot_w = std::max(640, static_cast<int>(boot_w * s + 0.5) & ~1);
-                boot_h = std::max(360, static_cast<int>(boot_h * s + 0.5) & ~1);
-                if (boot_w <= boot_h) boot_w = boot_h + 16;
-                need_post_boot_promote = true;
-            } else if (boot_w < 960 && boot_h < 640) {
-                boot_w = 960;
-                boot_h = std::max(360, static_cast<int>(std::lround(boot_w / aspect)) & ~1);
-                if (boot_w <= boot_h) boot_w = boot_h + 16;
-                need_post_boot_promote = true;
+        if (has_any_gui_tier && !natural_tier_present) {
+            if (depot_profile.gui_tier == DepotGuiTier::Res2048x1536) {
+                if (boot_w < 2048 && boot_h < 1536) {
+                    boot_w = 2048;
+                    boot_h = std::max(360, static_cast<int>(std::lround(boot_w / aspect)) & ~1);
+                    if (boot_w <= boot_h) boot_w = boot_h + 16;
+                    need_post_boot_promote = true;
+                }
+            } else if (depot_profile.gui_tier == DepotGuiTier::Res480x320) {
+                if (boot_w >= 960 || boot_h >= 640) {
+                    double s = std::min(958.0 / boot_w, 638.0 / boot_h);
+                    boot_w = std::max(480, static_cast<int>(boot_w * s + 0.5) & ~1);
+                    boot_h = std::max(320, static_cast<int>(boot_h * s + 0.5) & ~1);
+                    if (boot_w <= boot_h) boot_w = boot_h + 16;
+                    need_post_boot_promote = true;
+                }
+            } else {
+                if (boot_w > 1920 || boot_h > 1080) {
+                    double s = std::min(1920.0 / boot_w, 1080.0 / boot_h);
+                    boot_w = std::max(640, static_cast<int>(boot_w * s + 0.5) & ~1);
+                    boot_h = std::max(360, static_cast<int>(boot_h * s + 0.5) & ~1);
+                    if (boot_w <= boot_h) boot_w = boot_h + 16;
+                    need_post_boot_promote = true;
+                } else if (boot_w < 960 && boot_h < 640) {
+                    boot_w = 960;
+                    boot_h = std::max(360, static_cast<int>(std::lround(boot_w / aspect)) & ~1);
+                    if (boot_w <= boot_h) boot_w = boot_h + 16;
+                    need_post_boot_promote = true;
+                }
             }
         }
     }
@@ -899,13 +897,17 @@ int main(int argc, char** argv) {
                 input.ResetAllInputs();
             } else if (e.type == SDL_MOUSEBUTTONDOWN && e.button.button == SDL_BUTTON_LEFT && fn_touch_begin) {
                 mouse_down = true;
+                input.OnMouseClick();
                 float sx = 0.0f, sy = 0.0f;
                 map_mouse_to_render(e.button.x, e.button.y, sx, sy);
                 cpu.CallGuestWithF32(fn_touch_begin, {env_ptr, act, 0ULL}, {sx, sy});
-            } else if (e.type == SDL_MOUSEMOTION && mouse_down && fn_touch_move) {
-                float sx = 0.0f, sy = 0.0f;
-                map_mouse_to_render(e.motion.x, e.motion.y, sx, sy);
-                cpu.CallGuestWithF32(fn_touch_move, {env_ptr, act, 0ULL}, {sx, sy});
+            } else if (e.type == SDL_MOUSEMOTION) {
+                input.OnMouseClick();
+                if (mouse_down && fn_touch_move) {
+                    float sx = 0.0f, sy = 0.0f;
+                    map_mouse_to_render(e.motion.x, e.motion.y, sx, sy);
+                    cpu.CallGuestWithF32(fn_touch_move, {env_ptr, act, 0ULL}, {sx, sy});
+                }
             } else if (e.type == SDL_MOUSEBUTTONUP && e.button.button == SDL_BUTTON_LEFT && mouse_down && fn_touch_end) {
                 mouse_down = false;
                 float sx = 0.0f, sy = 0.0f;

@@ -124,6 +124,20 @@ void PcInput::ResetAllInputs() {
     }
 }
 
+bool PcInput::HasAnyKeyboardDriveInput() const {
+    if (std::fabs(kb_steer_) > 1e-4f || kb_throttle_ > 1e-4f || kb_brake_ > 1e-4f) return true;
+    for (bool b : kb_buttons) {
+        if (b) return true;
+    }
+    return false;
+}
+
+void PcInput::OnMouseClick() {
+    if (pads_.empty() && kb_announced_ && !HasAnyKeyboardDriveInput()) {
+        pending_kb_disconnect_ = true;
+    }
+}
+
 void PcInput::SetKeyState(SDL_Keycode key, bool down) {
     if (key == keys_.steer_left) key_left_pri_ = down;
     if (key == keys_.steer_left_alt) key_left_alt_ = down;
@@ -293,8 +307,22 @@ void PcInput::DispatchToGuest(CpuRuntime& cpu, ElfLoader& loader, FakeJvm& jvm, 
     const uint64_t fn_kdown = loader.FindExport("Java_com_firemint_realracing_MainActivity_onKeyPressed");
     const uint64_t fn_kup   = loader.FindExport("Java_com_firemint_realracing_MainActivity_onKeyReleased");
 
-    // 1. Announce virtual keyboard controller once
-    if (!kb_announced_ && fn_conn && cm_cls) {
+    // 1. Lazily announce virtual keyboard controller only once driving/gamepad keys are actually used,
+    // and cleanly disconnect it on menu mouse clicks when no physical gamepad is connected.
+    // Prevents RR3 (including v7.6.0 and other builds) from displaying controller joystick overlays
+    // or gamepad cursors on startup/menus when no controller is attached.
+    if (pending_kb_disconnect_ && kb_announced_ && fn_disc && cm_cls) {
+        cpu.CallGuest(fn_disc, {env_ptr, cm_cls, static_cast<uint64_t>(kKeyboardDeviceId)});
+        kb_announced_ = false;
+        pending_kb_disconnect_ = false;
+        kb_prev_axes.fill(0.0f);
+        kb_prev_buttons.fill(false);
+    }
+    const bool kb_active = HasAnyKeyboardDriveInput();
+    if (kb_active) {
+        pending_kb_disconnect_ = false;
+    }
+    if (!kb_announced_ && kb_active && fn_conn && cm_cls) {
         uint64_t jname = jvm.NewStringUtf("PC Keyboard Controller");
         uint64_t jdesc = jvm.NewStringUtf("pc-keyboard-virtual-0001");
         cpu.CallGuest(fn_conn, {
@@ -305,8 +333,8 @@ void PcInput::DispatchToGuest(CpuRuntime& cpu, ElfLoader& loader, FakeJvm& jvm, 
         kb_announced_ = true;
     }
 
-    // 2. Dispatch keyboard analog axes & buttons on change
-    if (fn_axis && cm_cls) {
+    // 2. Dispatch keyboard analog axes & buttons on change (only while virtual keyboard controller is active)
+    if (kb_announced_ && fn_axis && cm_cls) {
         std::array<float, static_cast<size_t>(Rr3Axis::Count)> cur{};
         cur[static_cast<size_t>(Rr3Axis::LThumbX)] = kb_steer_;
         cur[static_cast<size_t>(Rr3Axis::LTrigger)] = kb_brake_;
@@ -320,7 +348,7 @@ void PcInput::DispatchToGuest(CpuRuntime& cpu, ElfLoader& loader, FakeJvm& jvm, 
             }
         }
     }
-    if (fn_btn && cm_cls) {
+    if (kb_announced_ && fn_btn && cm_cls) {
         // ControllerManager.java:87: SetButtonValueJNI(int deviceId, boolean pressed, int buttonOrdinal)
         for (size_t i = 0; i < kb_buttons.size(); ++i) {
             if (kb_buttons[i] != kb_prev_buttons[i]) {

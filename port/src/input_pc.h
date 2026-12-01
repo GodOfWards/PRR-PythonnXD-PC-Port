@@ -96,6 +96,8 @@ public:
     void SetKeyState(SDL_Keycode key, bool down);
     // Clears all held keyboard/gamepad buttons & axes (e.g. on Alt-Tab / focus loss).
     void ResetAllInputs();
+    // Disconnects virtual keyboard controller when user clicks menus with mouse and no physical pad is attached.
+    void OnMouseClick();
 
     // Advances smooth keyboard analog steering ramp by dt_sec.
     void UpdateFrame(float dt_sec);
@@ -108,6 +110,8 @@ public:
     float KeyboardThrottle() const { return kb_throttle_; }
     float KeyboardBrake() const { return kb_brake_; }
     size_t ConnectedGamepadCount() const { return pads_.size(); }
+    bool HasAnyControllerAnnounced() const { return !pads_.empty() || kb_announced_; }
+    bool HasAnyKeyboardDriveInput() const;
     std::vector<std::string> ConnectedGamepadNames() const;
 
     static std::string DetectControllerFamily(const std::string& name, SDL_GameControllerType type);
@@ -135,6 +139,7 @@ private:
     KeyBindings keys_{};
     bool initialized_ = false;
     bool kb_announced_ = false;
+    bool pending_kb_disconnect_ = false;
     int32_t next_pad_dev_id_ = 2000;
 
     // Keyboard state (track primary and alt keys separately so releasing one never cancels the other)

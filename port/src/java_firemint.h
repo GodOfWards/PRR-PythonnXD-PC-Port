@@ -27,6 +27,9 @@ public:
     bool ShouldExit() const { return should_exit_; }
     void RequestExit() { should_exit_ = true; }
 
+    // Optional live query for ControllerManager.isControllerConnected() (false when no gamepad/kb-drive active).
+    void SetControllerConnectedQuery(std::function<bool()> cb) { is_controller_connected_ = std::move(cb); }
+
     // Queue a callback to run on the main/GL thread between frames.
     void PostGlCallback(std::function<void()> cb);
     void PumpGlCallbacks();
@@ -71,4 +74,5 @@ private:
 
     std::mutex cb_mtx_;
     std::vector<std::function<void()>> gl_callbacks_;
+    std::function<bool()> is_controller_connected_;
 };

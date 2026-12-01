@@ -132,6 +132,10 @@ public:
     uint64_t FindRegisteredNative(const std::string& class_name, const std::string& method_name,
                                   const std::string& sig = "") const;
 
+    // Returns true if the guest binary has queried GetFieldID / GetStaticFieldID for this field.
+    bool HasResolvedField(const std::string& class_name, const std::string& field_name,
+                          const std::string& sig, bool is_static = false) const;
+
     // Exception state (per-thread in JNI).
     void ThrowException(const std::string& class_name, const std::string& message);
     bool HasException() const;

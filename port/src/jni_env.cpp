@@ -349,6 +349,14 @@ uint64_t FakeJvm::FindRegisteredNative(const std::string& class_name, const std:
     return it2 != registered_natives_.end() ? it2->second : 0;
 }
 
+bool FakeJvm::HasResolvedField(const std::string& class_name, const std::string& field_name,
+                               const std::string& sig, bool is_static) const {
+    std::string cache_key = (is_static ? "SF:" : "IF:") + NormalizeClassName(class_name.c_str()) +
+                            ":" + field_name + ":" + sig;
+    std::lock_guard<std::mutex> lk(mtx_);
+    return field_id_cache_.find(cache_key) != field_id_cache_.end();
+}
+
 void FakeJvm::ThrowException(const std::string& class_name, const std::string& message) {
     uint64_t ex = NewObjectInstance(class_name);
     SetInstanceField(ex, "message", JniVal::Obj(NewStringUtf(message)));

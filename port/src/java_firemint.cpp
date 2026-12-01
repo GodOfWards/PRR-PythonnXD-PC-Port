@@ -561,8 +561,10 @@ struct GlyphVectorState {
     float total_h = 0.0f;
     int align = 0; // 0=left, 1=right, 2=center
     bool is_paragraph = false;
+    bool legacy_metrics = false;   // Pre-pixelTopOffset GlyphVector ABI (e.g. RR3 v7.6.0)
     RECT tight_bounds{0, 0, 1, 1}; // Single-line Paint.getTextBounds equivalent (baseline at y=0)
     float pixel_top_offset = 0.0f; // Paragraph line-0 ink top offset from layout top
+    float legacy_bounds_top = 0.0f; // Legacy m_bounds.top for paragraph canvas translation
 };
 
 } // namespace
@@ -1118,14 +1120,19 @@ void FiremintRuntime::RegisterClasses() {
                 rb.right = std::max(1, static_cast<int>(std::ceil(lw)));
                 rb.bottom = std::max(1, static_cast<int>(std::ceil(gv->font->descent)));
             }
+            const bool modern_gv =
+                j.HasResolvedField("com/firemint/realracing/GlyphVector", "pixelTopOffset", "F") ||
+                j.HasResolvedField("com/firemint/realracing/GlyphVector", "pixelBoundsW", "F");
+            gv->legacy_metrics = !modern_gv;
             gv->tight_bounds = rb;
             float bw = static_cast<float>(std::max<LONG>(1, rb.right - rb.left));
             float bh = static_cast<float>(std::max<LONG>(1, rb.bottom - rb.top));
             gv->max_line_w = bw;
             gv->total_h = bh;
 
+            // Modern RR3 (v14.0.1+) uses offsetY = -m_bounds.bottom; legacy RR3 (v7.6.0) uses -m_bounds.top.
             j.SetInstanceField(self, "offsetX", JniVal::Float(static_cast<float>(-rb.left)));
-            j.SetInstanceField(self, "offsetY", JniVal::Float(static_cast<float>(-rb.bottom)));
+            j.SetInstanceField(self, "offsetY", JniVal::Float(static_cast<float>(modern_gv ? -rb.bottom : -rb.top)));
             j.SetInstanceField(self, "boundsW", JniVal::Float(bw));
             j.SetInstanceField(self, "boundsH", JniVal::Float(bh));
             j.SetInstanceField(self, "pixelBoundsW", JniVal::Float(bw));
@@ -1237,6 +1244,11 @@ void FiremintRuntime::RegisterClasses() {
                 }
             }
 
+            const bool modern_gv =
+                j.HasResolvedField("com/firemint/realracing/GlyphVector", "pixelTopOffset", "F") ||
+                j.HasResolvedField("com/firemint/realracing/GlyphVector", "pixelBoundsW", "F");
+            gv->legacy_metrics = !modern_gv;
+
             float bw = std::ceil(gv->max_line_w);
             float bh = std::ceil(gv->total_h);
             float pbw = any_ink ? static_cast<float>(std::max(1, ink_r - ink_l)) : bw;
@@ -1244,10 +1256,23 @@ void FiremintRuntime::RegisterClasses() {
             gv->tight_bounds = any_ink ? RECT{ink_l, ink_t, ink_r, ink_b}
                                        : RECT{0, 0, static_cast<LONG>(bw), static_cast<LONG>(bh)};
 
-            j.SetInstanceField(self, "offsetX", JniVal::Float(0.0f));
-            j.SetInstanceField(self, "offsetY", JniVal::Float(last_bottom));
-            j.SetInstanceField(self, "boundsW", JniVal::Float(bw));
-            j.SetInstanceField(self, "boundsH", JniVal::Float(bh));
+            if (modern_gv) {
+                j.SetInstanceField(self, "offsetX", JniVal::Float(0.0f));
+                j.SetInstanceField(self, "offsetY", JniVal::Float(last_bottom));
+                j.SetInstanceField(self, "boundsW", JniVal::Float(bw));
+                j.SetInstanceField(self, "boundsH", JniVal::Float(bh));
+            } else {
+                // Exact legacy GlyphVector.java:217-229 (RR3 v7.6.0):
+                // offsetY = lineBaseline(0) - m_bounds.top, boundsH = m_bounds.height().
+                float b_top = std::min(0.0f, any_ink ? static_cast<float>(ink_t) : 0.0f) - 1.0f;
+                float b_bot = bh + 1.0f;
+                gv->legacy_bounds_top = b_top;
+                gv->total_h = std::max(1.0f, b_bot - b_top);
+                j.SetInstanceField(self, "offsetX", JniVal::Float(0.0f));
+                j.SetInstanceField(self, "offsetY", JniVal::Float(gv->font->ascent - b_top));
+                j.SetInstanceField(self, "boundsW", JniVal::Float(bw));
+                j.SetInstanceField(self, "boundsH", JniVal::Float(gv->total_h));
+            }
             j.SetInstanceField(self, "pixelBoundsW", JniVal::Float(pbw));
             j.SetInstanceField(self, "pixelBoundsH", JniVal::Float(pbh));
             j.SetInstanceField(self, "pixelTopOffset", JniVal::Float(gv->pixel_top_offset));
@@ -1307,15 +1332,16 @@ void FiremintRuntime::RegisterClasses() {
                     }
                 }
             } else {
-                // Paragraph: shift Y by -pixelTopOffset matching GlyphVector.java:340
+                // Paragraph: modern shifts Y by -pixelTopOffset; legacy shifts by -m_bounds.top.
                 float line_h = std::max(1.0f, gv->font->height);
+                float y_shift = gv->legacy_metrics ? gv->legacy_bounds_top : gv->pixel_top_offset;
                 for (size_t li = 0; li < gv->lines.size(); ++li) {
                     if (gv->lines[li].empty()) continue;
                     float lw = gv->font->MeasureLine(gv->lines[li], glyphs);
                     float ox = 0.0f;
                     if (gv->align == 2) ox = std::max(0.0f, (bw - lw) * 0.5f);
                     else if (gv->align == 1) ox = std::max(0.0f, bw - lw);
-                    float oy = static_cast<float>(li) * line_h + gv->font->ascent - gv->pixel_top_offset;
+                    float oy = static_cast<float>(li) * line_h + gv->font->ascent - y_shift;
                     RECT rb{};
                     std::vector<uint8_t> alpha;
                     if (gv->font->RasterizeRun(glyphs, ox, oy, rb, alpha)) {
@@ -1439,7 +1465,9 @@ void FiremintRuntime::RegisterClasses() {
     {
         JniClassDef d;
         d.name = "com/firemint/realracing/ControllerManager";
-        d.static_methods["isControllerConnected"] = [](FakeJvm&, uint64_t, const auto&) { return JniVal::Bool(true); };
+        d.static_methods["isControllerConnected"] = [this](FakeJvm&, uint64_t, const auto&) {
+            return JniVal::Bool(is_controller_connected_ ? is_controller_connected_() : false);
+        };
         jvm_.RegisterJniClass(std::move(d));
     }
     {
