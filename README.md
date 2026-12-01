@@ -35,6 +35,9 @@ From the launcher you can tweak:
 - Save import and export (`character.2.dat` backups)
 - Built-in update notifications and one-click or automatic updates from GitHub Releases
 
+TETO HELLO HELLO TETO HELLOOOOOOOOO
+![Kasane Teto](https://cdn.discordapp.com/attachments/822494544494723083/1577297100708782130/FDA46AEA-E6B4-4509-A81D-352FDFE5E7E0.png?ex=6b100be5&is=6b0eba65&hm=e809883a3bc4f9975f20cf14815470db459fc07900730f60e0385fc302c697b9&)
+
 ## Installing
 
 > [!CAUTION]
