@@ -696,13 +696,14 @@ bool ExtractUpdateZipToStaging(const std::filesystem::path& zip_path,
             continue;
         }
 
-        // Preserve the user's existing rr3_pc.ini settings and paths!
+        // Keep user config, saves, binaries, and version folders intact.
         std::string low_name = ToLowerAscii(name);
         if (keep_existing_ini && low_name == "rr3_pc.ini") {
             continue;
         }
-        // Never touch user save/work_bins directories even if an archive unexpectedly contained them
-        if (low_name.rfind("userdata/", 0) == 0 || low_name.rfind("work_bins/", 0) == 0) {
+        if (low_name.rfind("userdata/", 0) == 0 ||
+            low_name.rfind("work_bins/", 0) == 0 ||
+            low_name.rfind("versions/", 0) == 0) {
             continue;
         }
 
@@ -776,14 +777,14 @@ bool LaunchUpdateApplyHelper(const std::filesystem::path& staging_dir,
     const std::string exe_s = (install_dir / "rr3_pc.exe").string();
 
     bat << "@echo off\r\n"
-        << "setlocal\r\n"
+        << "setlocal EnableDelayedExpansion\r\n"
         << "set \"PID=" << pid << "\"\r\n"
         << "set /a TRIES=0\r\n"
         << ":wait_exit\r\n"
-        << "tasklist /FI \"PID eq %PID%\" 2>nul | find /I \"%PID%\" >nul\r\n"
+        << "tasklist /NH /FI \"PID eq !PID!\" 2>nul | find /I \"!PID!\" >nul\r\n"
         << "if not errorlevel 1 (\r\n"
         << "  set /a TRIES+=1\r\n"
-        << "  if %TRIES% GEQ 60 goto apply_now\r\n"
+        << "  if !TRIES! GEQ 60 goto apply_now\r\n"
         << "  ping 127.0.0.1 -n 2 >nul\r\n"
         << "  goto wait_exit\r\n"
         << ")\r\n"
@@ -793,14 +794,14 @@ bool LaunchUpdateApplyHelper(const std::filesystem::path& staging_dir,
         << "xcopy /E /Y /I /Q \"" << stage_s << "\\*\" \"" << dst_s << "\\\" >nul 2>&1\r\n"
         << "if errorlevel 1 (\r\n"
         << "  set /a COPY_TRIES+=1\r\n"
-        << "  if %COPY_TRIES% LSS 10 (\r\n"
+        << "  if !COPY_TRIES! LSS 15 (\r\n"
         << "    ping 127.0.0.1 -n 2 >nul\r\n"
         << "    goto copy_retry\r\n"
         << "  )\r\n"
         << ")\r\n"
         << "rmdir /S /Q \"" << stage_s << "\" >nul 2>&1\r\n"
         << "del /F /Q \"" << zip_s << "\" >nul 2>&1\r\n"
-        << "start \"\" \"" << exe_s << "\"\r\n"
+        << "start \"\" /D \"" << dst_s << "\" \"" << exe_s << "\"\r\n"
         << "del /F /Q \"%~f0\" >nul 2>&1\r\n";
     bat.close();
     if (!bat.good()) {
@@ -808,6 +809,8 @@ bool LaunchUpdateApplyHelper(const std::filesystem::path& staging_dir,
         return false;
     }
 
+    // Use CREATE_NO_WINDOW without DETACHED_PROCESS; combining both breaks piped commands
+    // (such as tasklist | find) inside cmd.exe and stalls the helper before files are copied.
     std::wstring cmdline = L"cmd.exe /C \"\"" + script_path.wstring() + L"\"\"";
     STARTUPINFOW si{};
     si.cb = sizeof(si);
@@ -815,7 +818,7 @@ bool LaunchUpdateApplyHelper(const std::filesystem::path& staging_dir,
     si.wShowWindow = SW_HIDE;
     PROCESS_INFORMATION pi{};
     if (!CreateProcessW(nullptr, cmdline.data(), nullptr, nullptr, FALSE,
-                        CREATE_NO_WINDOW | DETACHED_PROCESS, nullptr,
+                        CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP, nullptr,
                         install_dir.c_str(), &si, &pi)) {
         out_error = "Could not start update helper process.";
         return false;
