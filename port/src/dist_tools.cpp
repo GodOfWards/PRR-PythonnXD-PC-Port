@@ -364,9 +364,8 @@ bool EnsureApkResExtracted(const std::filesystem::path& apk_path,
     const auto apk_out = userdata_dir / "apk";
     const auto stamp_path = apk_out / ".apk_source.txt";
 
-    // Build a fast fingerprint (filename + file size + last write time) so switching APKs
-    // (e.g. Project Resurrection APK over original EA game data, or RR3 v7.6.0) always refreshes
-    // userdata/apk/res/ instead of reusing stale resources from a different build.
+    // Fingerprint the APK by filename, size, and mtime so switching builds
+    // refreshes userdata/apk/res/ with the current APK's resources.
     std::string apk_sig;
     if (has_apk) {
         const auto sz = std::filesystem::file_size(apk_path, ec);
@@ -553,7 +552,7 @@ bool EnsureApkResExtracted(const std::filesystem::path& apk_path,
 
     size_t extracted_count = 0;
     std::string err;
-    // Clear stale unpacked APK res/ when switching APK builds so mismatched shaders/lists never linger.
+    // Clear old unpacked APK res/ before extracting a new build.
     if (std::filesystem::is_directory(apk_out / "res", ec)) {
         std::filesystem::remove_all(apk_out / "res", ec);
     }
@@ -660,7 +659,7 @@ bool ClearPortRuntimeFolders(const std::filesystem::path& userdata_dir,
         }
     };
 
-    // If work_bins_dir points to .../work_bins/lib/arm64-v8a, delete the top-level work_bins folder cleanly.
+    // If work_bins_dir points inside work_bins/lib/arm64-v8a, remove the top-level work_bins folder.
     std::filesystem::path wb_root = work_bins_dir;
     if (!wb_root.empty()) {
         std::filesystem::path cur = wb_root.lexically_normal();
@@ -876,11 +875,17 @@ GameDataStatus CheckGameDataStatus(const PcConfig& cfg) {
     if (st.has_libs && st.is_project_resurrection && !st.has_depot) {
         oss << "Ready to play (Project Resurrection · downloads assets online)";
     } else if (st.has_libs && st.has_depot) {
-        const char* build_tag = st.is_project_resurrection
-                                    ? "Project Resurrection"
-                                    : (st.hash_matches
-                                           ? "RR3 v14.0.1"
-                                           : (st.is_patched_14_0_1 ? "RR3 v14.0.1 modded" : "RR3 custom version"));
+        std::string build_tag;
+        if (st.is_project_resurrection) {
+            build_tag = "Project Resurrection";
+        } else if (st.hash_matches) {
+            build_tag = "RR3 v14.0.1";
+        } else if (st.is_patched_14_0_1) {
+            build_tag = "RR3 v14.0.1 modded";
+        } else {
+            const std::string ver = DetectInstalledGameVersion(cfg);
+            build_tag = ver.empty() ? "RR3 custom version" : ("RR3 v" + ver);
+        }
         oss << "Ready to play (" << build_tag
             << " · " << DepotGpuFormatToString(st.depot_profile.gpu_format)
             << " · UI " << DepotGuiTierToDirName(st.depot_profile.gui_tier) << ")";
@@ -1554,5 +1559,546 @@ bool ImportSaveFiles(const std::vector<std::filesystem::path>& src_files,
         return false;
     }
     out_status = "Imported " + std::to_string(imported) + " save file(s)." + backup_note;
+    return true;
+}
+
+namespace {
+
+std::string ToLowerAscii(std::string s) {
+    std::transform(s.begin(), s.end(), s.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return s;
+}
+
+std::string TrimAscii(std::string s) {
+    auto not_sp = [](unsigned char c) { return c > ' '; };
+    s.erase(s.begin(), std::find_if(s.begin(), s.end(), not_sp));
+    s.erase(std::find_if(s.rbegin(), s.rend(), not_sp).base(), s.end());
+    return s;
+}
+
+bool ExtractZipSingleFile(const std::filesystem::path& zip_path,
+                          const std::string& target_entry,
+                          std::vector<uint8_t>& out_bytes) {
+    out_bytes.clear();
+    std::ifstream in(zip_path, std::ios::binary | std::ios::ate);
+    if (!in.is_open()) return false;
+    const int64_t fsz = static_cast<int64_t>(in.tellg());
+    if (fsz < 22) return false;
+
+    const size_t search_len = static_cast<size_t>(std::min<int64_t>(fsz, 65557));
+    std::vector<uint8_t> tail(search_len);
+    in.seekg(fsz - static_cast<int64_t>(search_len), std::ios::beg);
+    in.read(reinterpret_cast<char*>(tail.data()), static_cast<std::streamsize>(search_len));
+
+    int64_t eocd = -1;
+    if (!FindZipEocd(tail.data(), tail.size(), eocd)) return false;
+
+    const uint16_t count = ReadLe16(tail.data() + eocd + 10);
+    const uint32_t cd_sz = ReadLe32(tail.data() + eocd + 12);
+    const uint32_t cd_off = ReadLe32(tail.data() + eocd + 16);
+    if (static_cast<int64_t>(cd_off) + cd_sz > fsz) return false;
+
+    std::vector<uint8_t> cd(cd_sz);
+    in.seekg(cd_off, std::ios::beg);
+    in.read(reinterpret_cast<char*>(cd.data()), static_cast<std::streamsize>(cd_sz));
+    if (!in.good()) return false;
+
+    size_t pos = 0;
+    for (uint16_t idx = 0; idx < count && pos + 46 <= cd.size(); ++idx) {
+        if (ReadLe32(cd.data() + pos) != 0x02014b50u) break;
+        const uint16_t method = ReadLe16(cd.data() + pos + 10);
+        const uint32_t comp_sz = ReadLe32(cd.data() + pos + 20);
+        const uint32_t uncomp_sz = ReadLe32(cd.data() + pos + 24);
+        const uint16_t name_len = ReadLe16(cd.data() + pos + 28);
+        const uint16_t extra_len = ReadLe16(cd.data() + pos + 30);
+        const uint16_t comment_len = ReadLe16(cd.data() + pos + 32);
+        const uint32_t lfh_off = ReadLe32(cd.data() + pos + 42);
+        if (pos + 46 + name_len > cd.size()) break;
+
+        std::string name(reinterpret_cast<const char*>(cd.data() + pos + 46), name_len);
+        pos += 46 + name_len + extra_len + comment_len;
+        if (name != target_entry) continue;
+
+        uint8_t lfh[30]{};
+        in.seekg(lfh_off, std::ios::beg);
+        in.read(reinterpret_cast<char*>(lfh), sizeof(lfh));
+        if (!in.good() || ReadLe32(lfh) != 0x04034b50u) return false;
+        const int64_t data_off = static_cast<int64_t>(lfh_off) + 30 + ReadLe16(lfh + 26) + ReadLe16(lfh + 28);
+        if (data_off + comp_sz > fsz) return false;
+
+        std::vector<uint8_t> raw(comp_sz);
+        in.seekg(data_off, std::ios::beg);
+        in.read(reinterpret_cast<char*>(raw.data()), static_cast<std::streamsize>(comp_sz));
+        if (!in.good()) return false;
+        if (method == 0) {
+            out_bytes = std::move(raw);
+            return true;
+        }
+        if (method == 8) {
+            return InflateRaw(raw.data(), raw.size(), out_bytes, uncomp_sz);
+        }
+        return false;
+    }
+    return false;
+}
+
+std::string Utf16LeToAscii(const uint8_t* p, size_t u16_len) {
+    std::string out;
+    out.reserve(u16_len);
+    for (size_t i = 0; i < u16_len; ++i) {
+        uint16_t ch = ReadLe16(p + i * 2);
+        out.push_back((ch >= 32 && ch < 127) ? static_cast<char>(ch) : '?');
+    }
+    return out;
+}
+
+void ReadProfileIniFile(const std::filesystem::path& ini_path,
+                        std::string& apk_path,
+                        std::string& readonly_files_dir,
+                        bool& online_mode,
+                        bool& has_online) {
+    has_online = false;
+    std::ifstream in(ini_path);
+    if (!in.is_open()) return;
+    std::string line;
+    while (std::getline(in, line)) {
+        line = TrimAscii(line);
+        if (line.empty() || line[0] == '#' || line[0] == ';' || line[0] == '[') continue;
+        auto eq = line.find('=');
+        if (eq == std::string::npos) continue;
+        std::string key = TrimAscii(line.substr(0, eq));
+        std::string val = TrimAscii(line.substr(eq + 1));
+        if (key == "apk_path") apk_path = val;
+        else if (key == "readonly_files_dir") readonly_files_dir = val;
+        else if (key == "online_mode") {
+            std::string low = ToLowerAscii(val);
+            online_mode = (low == "1" || low == "true" || low == "yes" || low == "on");
+            has_online = true;
+        }
+    }
+}
+
+} // namespace
+
+ApkManifestInfo DetectApkManifestInfo(const std::filesystem::path& apk_path) {
+    ApkManifestInfo info;
+    std::vector<uint8_t> buf;
+    if (!ExtractZipSingleFile(apk_path, "AndroidManifest.xml", buf)) return info;
+    if (buf.size() < 8 || ReadLe16(buf.data()) != 0x0003u) return info;
+
+    std::vector<std::string> strings;
+    std::vector<uint32_t> res_ids;
+    size_t pos = 8;
+    while (pos + 8 <= buf.size()) {
+        const uint16_t ctype = ReadLe16(buf.data() + pos);
+        const uint16_t hdr_sz = ReadLe16(buf.data() + pos + 2);
+        const uint32_t csz = ReadLe32(buf.data() + pos + 4);
+        if (csz < 8 || hdr_sz < 8 || pos + csz > buf.size()) break;
+
+        if (ctype == 0x0001u && csz >= 28) { // RES_STRING_POOL_TYPE
+            const uint32_t scount = ReadLe32(buf.data() + pos + 8);
+            const uint32_t flags = ReadLe32(buf.data() + pos + 16);
+            const uint32_t soff = ReadLe32(buf.data() + pos + 20);
+            const bool utf8 = (flags & (1u << 8)) != 0;
+            if (static_cast<uint64_t>(hdr_sz) + static_cast<uint64_t>(scount) * 4 <= csz && soff < csz) {
+                strings.reserve(scount);
+                const size_t base = pos + soff;
+                for (uint32_t i = 0; i < scount; ++i) {
+                    const uint32_t off = ReadLe32(buf.data() + pos + hdr_sz + i * 4);
+                    size_t p = base + off;
+                    if (p >= pos + csz) { strings.emplace_back(); continue; }
+                    if (utf8) {
+                        uint8_t b0 = buf[p];
+                        p += (b0 & 0x80) ? 2 : 1;
+                        if (p >= pos + csz) { strings.emplace_back(); continue; }
+                        size_t blen = buf[p];
+                        if (blen & 0x80) {
+                            if (p + 1 >= pos + csz) { strings.emplace_back(); continue; }
+                            blen = ((blen & 0x7Fu) << 8) | buf[p + 1];
+                            p += 2;
+                        } else {
+                            p += 1;
+                        }
+                        if (p + blen <= pos + csz) {
+                            strings.emplace_back(reinterpret_cast<const char*>(buf.data() + p), blen);
+                        } else {
+                            strings.emplace_back();
+                        }
+                    } else {
+                        if (p + 2 > pos + csz) { strings.emplace_back(); continue; }
+                        size_t u16 = ReadLe16(buf.data() + p);
+                        p += 2;
+                        if (u16 & 0x8000u) {
+                            if (p + 2 > pos + csz) { strings.emplace_back(); continue; }
+                            u16 = ((u16 & 0x7FFFu) << 16) | ReadLe16(buf.data() + p);
+                            p += 2;
+                        }
+                        if (p + u16 * 2 <= pos + csz) {
+                            strings.push_back(Utf16LeToAscii(buf.data() + p, u16));
+                        } else {
+                            strings.emplace_back();
+                        }
+                    }
+                }
+            }
+        } else if (ctype == 0x0180u) { // RES_XML_RESOURCE_MAP_TYPE
+            const size_t cnt = (csz - hdr_sz) / 4;
+            res_ids.resize(cnt);
+            for (size_t i = 0; i < cnt; ++i) {
+                res_ids[i] = ReadLe32(buf.data() + pos + hdr_sz + i * 4);
+            }
+        } else if (ctype == 0x0102u && pos + hdr_sz + 20 <= pos + csz) { // RES_XML_START_ELEMENT_TYPE
+            const int32_t name_idx = static_cast<int32_t>(ReadLe32(buf.data() + pos + hdr_sz + 4));
+            const uint16_t attr_start = ReadLe16(buf.data() + pos + hdr_sz + 8);
+            const uint16_t attr_sz = ReadLe16(buf.data() + pos + hdr_sz + 10);
+            const uint16_t attr_cnt = ReadLe16(buf.data() + pos + hdr_sz + 12);
+            if (name_idx >= 0 && static_cast<size_t>(name_idx) < strings.size() && strings[name_idx] == "manifest" &&
+                attr_sz >= 20) {
+                size_t ap = pos + hdr_sz + attr_start;
+                for (uint16_t a = 0; a < attr_cnt && ap + 20 <= pos + csz; ++a, ap += attr_sz) {
+                    const int32_t aname = static_cast<int32_t>(ReadLe32(buf.data() + ap + 4));
+                    const int32_t araw = static_cast<int32_t>(ReadLe32(buf.data() + ap + 8));
+                    const uint8_t atype = buf[ap + 15];
+                    const int32_t adata = static_cast<int32_t>(ReadLe32(buf.data() + ap + 16));
+                    const std::string key = (aname >= 0 && static_cast<size_t>(aname) < strings.size())
+                                                ? strings[aname]
+                                                : std::string();
+                    const uint32_t rid = (aname >= 0 && static_cast<size_t>(aname) < res_ids.size())
+                                             ? res_ids[aname]
+                                             : 0u;
+                    auto str_val = [&]() -> std::string {
+                        if (araw >= 0 && static_cast<size_t>(araw) < strings.size()) return strings[araw];
+                        if (atype == 3 && adata >= 0 && static_cast<size_t>(adata) < strings.size()) return strings[adata];
+                        return {};
+                    };
+                    if (key == "versionName" || rid == 0x0101021cu) {
+                        info.version_name = str_val();
+                    } else if (key == "package") {
+                        info.package_name = str_val();
+                    }
+                }
+                break;
+            }
+        }
+        pos += csz;
+    }
+    return info;
+}
+
+std::string DetectInstalledGameVersion(const PcConfig& cfg) {
+    std::error_code ec;
+    if (!cfg.apk_path.empty() && std::filesystem::is_regular_file(cfg.apk_path, ec)) {
+        const ApkManifestInfo mi = DetectApkManifestInfo(cfg.apk_path);
+        if (!mi.version_name.empty()) {
+            return mi.version_name;
+        }
+    }
+
+    auto extract_dotted_version = [](const std::string& text) -> std::string {
+        for (size_t i = 0; i < text.size(); ++i) {
+            if (!std::isdigit(static_cast<unsigned char>(text[i]))) continue;
+            size_t j = i;
+            int dots = 0;
+            while (j < text.size()) {
+                unsigned char ch = static_cast<unsigned char>(text[j]);
+                if (std::isdigit(ch)) {
+                    ++j;
+                } else if (ch == '.' && j + 1 < text.size() &&
+                           std::isdigit(static_cast<unsigned char>(text[j + 1]))) {
+                    ++dots;
+                    ++j;
+                } else {
+                    break;
+                }
+            }
+            if (dots >= 2 || (dots == 1 && (i > 0 && (text[i - 1] == 'v' || text[i - 1] == 'V')))) {
+                return text.substr(i, j - i);
+            }
+            i = j;
+        }
+        return {};
+    };
+
+    if (!cfg.active_version.empty()) {
+        std::string v = extract_dotted_version(cfg.active_version);
+        if (!v.empty()) return v;
+    }
+    if (!cfg.apk_path.empty()) {
+        std::string v = extract_dotted_version(std::filesystem::path(cfg.apk_path).filename().string());
+        if (!v.empty()) return v;
+    }
+    return "14.0.1";
+}
+
+std::string SanitizeVersionProfileId(const std::string& raw) {
+    std::string out;
+    out.reserve(std::min<size_t>(raw.size(), 48));
+    bool prev_dash = false;
+    for (unsigned char c : raw) {
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+            (c >= '0' && c <= '9') || c == '.' || c == '_') {
+            out.push_back(static_cast<char>(c));
+            prev_dash = false;
+        } else if (c == '-' || c == ' ') {
+            if (!out.empty() && !prev_dash) {
+                out.push_back('-');
+                prev_dash = true;
+            }
+        }
+        if (out.size() >= 48) break;
+    }
+    while (!out.empty() && (out.back() == '-' || out.back() == '.')) out.pop_back();
+    while (!out.empty() && (out.front() == '-' || out.front() == '.')) out.erase(out.begin());
+    if (out.empty() || out == "." || out == "..") return "RR3-Custom";
+    return out;
+}
+
+std::string SuggestVersionProfileId(const std::filesystem::path& apk_path,
+                                    const std::filesystem::path& extracted_so_path) {
+    const std::string sha = extracted_so_path.empty() ? std::string() : ComputeFileSha256Hex(extracted_so_path);
+    const bool exact_14_0_1 = (sha == kExpectedRr3SoSha256);
+    if (!exact_14_0_1 && !extracted_so_path.empty() && IsProjectResurrectionSo(extracted_so_path)) {
+        return "Project-Resurrection";
+    }
+
+    const ApkManifestInfo mi = DetectApkManifestInfo(apk_path);
+    const std::string fname_low = ToLowerAscii(apk_path.filename().string());
+    if (!mi.version_name.empty()) {
+        std::string id = "RR3-v" + mi.version_name;
+        if (fname_low.find("premium") != std::string::npos) {
+            id += "-Premium";
+        } else if (mi.package_name.size() >= 3 &&
+                   mi.package_name.compare(mi.package_name.size() - 3, 3, "_na") == 0) {
+            id += "-NA";
+        } else if (!mi.package_name.empty() && mi.package_name != "com.ea.games.r3_row") {
+            auto dot = mi.package_name.rfind('.');
+            std::string tail = (dot != std::string::npos) ? mi.package_name.substr(dot + 1) : mi.package_name;
+            if (!tail.empty()) id += "-" + tail;
+        } else if (mi.version_name == "14.0.1" && !sha.empty() && !exact_14_0_1) {
+            id += "-Mod";
+        }
+        return SanitizeVersionProfileId(id);
+    }
+
+    if (exact_14_0_1) return "RR3-v14.0.1";
+    return SanitizeVersionProfileId(apk_path.stem().string());
+}
+
+std::vector<VersionProfileInfo> ListVersionProfiles(const std::filesystem::path& base_dir) {
+    std::vector<VersionProfileInfo> list;
+    std::error_code ec;
+
+    const auto versions_root = base_dir / "versions";
+    if (std::filesystem::is_directory(versions_root, ec)) {
+        for (const auto& entry : std::filesystem::directory_iterator(versions_root, ec)) {
+            if (ec) break;
+            if (!entry.is_directory(ec)) continue;
+            std::string id = entry.path().filename().string();
+            if (id.empty() || id[0] == '.') continue;
+            VersionProfileInfo info;
+            info.id = id;
+            info.display_name = id;
+            info.root_dir = entry.path().lexically_normal();
+            info.userdata_dir = (info.root_dir / "userdata").lexically_normal();
+            info.work_bins_dir = (info.root_dir / "work_bins" / "lib" / "arm64-v8a").lexically_normal();
+            info.has_libs = std::filesystem::is_regular_file(info.work_bins_dir / "libRealRacing3.so", ec);
+            bool has_on = false;
+            ReadProfileIniFile(info.root_dir / "profile.ini",
+                               info.apk_path, info.readonly_files_dir, info.online_mode, has_on);
+            list.push_back(std::move(info));
+        }
+    }
+
+    std::sort(list.begin(), list.end(), [](const VersionProfileInfo& a, const VersionProfileInfo& b) {
+        return ToLowerAscii(a.id) < ToLowerAscii(b.id);
+    });
+
+    // Include legacy root userdata/work_bins as "Default (legacy)" if present on disk
+    const auto leg_ud = (base_dir / "userdata").lexically_normal();
+    const auto leg_wb = (base_dir / "work_bins" / "lib" / "arm64-v8a").lexically_normal();
+    if (std::filesystem::exists(leg_ud, ec) || std::filesystem::exists(base_dir / "work_bins", ec)) {
+        VersionProfileInfo leg;
+        leg.id = "";
+        leg.display_name = "Default (legacy)";
+        leg.root_dir = base_dir.lexically_normal();
+        leg.userdata_dir = leg_ud;
+        leg.work_bins_dir = leg_wb;
+        leg.is_legacy = true;
+        leg.has_libs = std::filesystem::is_regular_file(leg_wb / "libRealRacing3.so", ec);
+        list.push_back(std::move(leg));
+    }
+    return list;
+}
+
+bool SaveVersionProfileMeta(const std::filesystem::path& base_dir,
+                            const std::string& profile_id,
+                            const PcConfig& cfg) {
+    if (profile_id.empty()) return true;
+    const std::string safe_id = SanitizeVersionProfileId(profile_id);
+    const auto root = base_dir / "versions" / safe_id;
+    std::error_code ec;
+    std::filesystem::create_directories(root, ec);
+    std::ofstream out(root / "profile.ini", std::ios::trunc);
+    if (!out.is_open()) return false;
+    out << "apk_path=" << cfg.apk_path << "\n"
+        << "readonly_files_dir=" << cfg.readonly_files_dir << "\n"
+        << "online_mode=" << (cfg.online_mode ? "true" : "false") << "\n";
+    return out.good();
+}
+
+bool LoadVersionProfileMeta(const std::filesystem::path& base_dir,
+                            const std::string& profile_id,
+                            PcConfig& cfg) {
+    if (profile_id.empty()) {
+        cfg.active_version.clear();
+        cfg.userdata_dir = (base_dir / "userdata").lexically_normal().string();
+        cfg.work_bins_dir = (base_dir / "work_bins" / "lib" / "arm64-v8a").lexically_normal().string();
+        return true;
+    }
+
+    const std::string safe_id = SanitizeVersionProfileId(profile_id);
+    const auto root = (base_dir / "versions" / safe_id).lexically_normal();
+    cfg.active_version = safe_id;
+    cfg.userdata_dir = (root / "userdata").lexically_normal().string();
+    cfg.work_bins_dir = (root / "work_bins" / "lib" / "arm64-v8a").lexically_normal().string();
+
+    std::error_code ec;
+    const auto meta_ini = root / "profile.ini";
+    if (std::filesystem::is_regular_file(meta_ini, ec)) {
+        std::string apk, ro;
+        bool on = cfg.online_mode;
+        bool has_on = false;
+        ReadProfileIniFile(meta_ini, apk, ro, on, has_on);
+        cfg.apk_path = apk;
+        cfg.readonly_files_dir = ro;
+        if (has_on) cfg.online_mode = on;
+    }
+    return true;
+}
+
+bool DeleteVersionProfile(const std::filesystem::path& base_dir,
+                          const std::string& profile_id,
+                          const std::filesystem::path& readonly_files_dir,
+                          std::string& out_status) {
+    if (profile_id.empty()) {
+        return ClearPortRuntimeFolders(base_dir / "userdata",
+                                       base_dir / "work_bins" / "lib" / "arm64-v8a",
+                                       readonly_files_dir,
+                                       out_status);
+    }
+
+    const std::string safe_id = SanitizeVersionProfileId(profile_id);
+    const auto versions_root = (base_dir / "versions").lexically_normal();
+    const auto target = (versions_root / safe_id).lexically_normal();
+    std::error_code ec;
+    if (!std::filesystem::exists(target, ec)) {
+        out_status = "Version folder '" + safe_id + "' is already absent.";
+        return true;
+    }
+
+    const auto c_root = std::filesystem::weakly_canonical(versions_root, ec);
+    const auto c_tgt = std::filesystem::weakly_canonical(target, ec);
+    if (c_root.empty() || c_tgt.empty() ||
+        c_tgt.wstring().rfind(c_root.wstring(), 0) != 0 ||
+        _wcsicmp(c_tgt.c_str(), c_root.c_str()) == 0) {
+        out_status = "Refused unsafe version folder path.";
+        return false;
+    }
+    if (!readonly_files_dir.empty()) {
+        const auto c_ro = std::filesystem::weakly_canonical(readonly_files_dir, ec);
+        if (!c_ro.empty() && _wcsicmp(c_tgt.c_str(), c_ro.c_str()) == 0) {
+            out_status = "Refused to delete read-only game data folder.";
+            return false;
+        }
+    }
+
+    std::filesystem::remove_all(target, ec);
+    if (ec) {
+        out_status = "Could not delete version '" + safe_id + "': " + ec.message();
+        return false;
+    }
+    out_status = "Deleted version folder versions/" + safe_id + " (userdata & work_bins).";
+    return true;
+}
+
+bool ExtractApkToVersionProfile(const std::filesystem::path& apk_path,
+                                const std::filesystem::path& base_dir,
+                                PcConfig& cfg,
+                                std::string& out_profile_id,
+                                std::string& out_status) {
+    out_profile_id.clear();
+    std::error_code ec;
+    const auto staging_root = base_dir / "versions" / ".staging";
+    const auto staging_arm64 = staging_root / "lib" / "arm64-v8a";
+    std::filesystem::remove_all(staging_root, ec);
+
+    std::string ext_status;
+    if (!ExtractArm64LibsFromApk(apk_path, staging_arm64, ext_status)) {
+        std::filesystem::remove_all(staging_root, ec);
+        out_status = ext_status;
+        return false;
+    }
+
+    const auto staged_so = staging_arm64 / "libRealRacing3.so";
+    const std::string profile_id = SuggestVersionProfileId(apk_path, staged_so);
+    const bool is_prr = (ComputeFileSha256Hex(staged_so) != kExpectedRr3SoSha256) &&
+                        IsProjectResurrectionSo(staged_so);
+
+    // Preserve previous active profile's metadata before switching away.
+    if (!cfg.active_version.empty() && cfg.active_version != profile_id) {
+        SaveVersionProfileMeta(base_dir, cfg.active_version, cfg);
+    }
+
+    const auto ver_root = (base_dir / "versions" / profile_id).lexically_normal();
+    const auto dst_arm64 = (ver_root / "work_bins" / "lib" / "arm64-v8a").lexically_normal();
+    const auto dst_ud = (ver_root / "userdata").lexically_normal();
+    std::filesystem::create_directories(dst_arm64, ec);
+    std::filesystem::create_directories(dst_ud, ec);
+
+    for (const auto& entry : std::filesystem::directory_iterator(staging_arm64, ec)) {
+        if (ec || !entry.is_regular_file(ec)) continue;
+        std::filesystem::copy_file(entry.path(), dst_arm64 / entry.path().filename(),
+                                   std::filesystem::copy_options::overwrite_existing, ec);
+        if (ec) {
+            std::filesystem::remove_all(staging_root, ec);
+            out_status = "Failed moving extracted library into versions/" + profile_id + ": " + ec.message();
+            return false;
+        }
+    }
+    std::filesystem::remove_all(staging_root, ec);
+
+    const bool had_meta = std::filesystem::is_regular_file(ver_root / "profile.ini", ec);
+    if (had_meta && cfg.active_version != profile_id) {
+        LoadVersionProfileMeta(base_dir, profile_id, cfg);
+    } else {
+        cfg.active_version = profile_id;
+        cfg.userdata_dir = dst_ud.string();
+        cfg.work_bins_dir = dst_arm64.string();
+        if (is_prr && !had_meta) {
+            // Project Resurrection downloads its own assets into its isolated userdata/.depot.
+            cfg.readonly_files_dir.clear();
+            cfg.online_mode = true;
+        }
+    }
+    cfg.apk_path = apk_path.string();
+    if (is_prr) {
+        cfg.online_mode = true;
+    }
+
+    std::string dep_st;
+    EnsureDepotOverlayConsistent(cfg.readonly_files_dir, cfg.userdata_dir, dep_st);
+    std::string res_st;
+    const bool res_ok = EnsureApkResExtracted(cfg.apk_path, cfg.readonly_files_dir, cfg.userdata_dir, res_st);
+
+    SaveVersionProfileMeta(base_dir, profile_id, cfg);
+    out_profile_id = profile_id;
+
+    out_status = ext_status;
+    if (res_ok && !res_st.empty()) {
+        out_status += "\n" + res_st;
+    }
+    out_status += "\n\nSaved to versions/" + profile_id + "/ (userdata & work_bins isolated).";
+    out_status += "\nSwitch versions anytime using the Version selector in Files & saves.";
     return true;
 }

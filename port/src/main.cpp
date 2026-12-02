@@ -149,18 +149,29 @@ SDL_Keycode ParseKeyOrDefault(const std::string& name, SDL_Keycode fallback) {
     return k != SDLK_UNKNOWN ? k : fallback;
 }
 
+SDL_Keycode ParseOptionalKey(const std::string& name) {
+    if (name.empty()) return SDLK_UNKNOWN;
+    return SDL_GetKeyFromName(name.c_str());
+}
+
 KeyBindings BuildKeyBindings(const PcConfig& cfg) {
     KeyBindings b;
     b.throttle = ParseKeyOrDefault(cfg.key_throttle, SDLK_w);
+    b.throttle_alt = ParseOptionalKey(cfg.key_throttle_2);
     b.brake = ParseKeyOrDefault(cfg.key_brake, SDLK_s);
+    b.brake_alt = ParseOptionalKey(cfg.key_brake_2);
     b.steer_left = ParseKeyOrDefault(cfg.key_left, SDLK_a);
+    b.steer_left_alt = ParseOptionalKey(cfg.key_left_2);
     b.steer_right = ParseKeyOrDefault(cfg.key_right, SDLK_d);
-    b.handbrake = ParseKeyOrDefault(cfg.key_handbrake, SDLK_SPACE);
+    b.steer_right_alt = ParseOptionalKey(cfg.key_right_2);
     b.camera = ParseKeyOrDefault(cfg.key_camera, SDLK_c);
+    b.camera_alt = ParseOptionalKey(cfg.key_camera_2);
     b.rear_view = ParseKeyOrDefault(cfg.key_rear_view, SDLK_v);
+    b.rear_view_alt = ParseOptionalKey(cfg.key_rear_view_2);
     b.confirm = ParseKeyOrDefault(cfg.key_confirm, SDLK_RETURN);
     b.back = ParseKeyOrDefault(cfg.key_back, SDLK_ESCAPE);
     b.pause = ParseKeyOrDefault(cfg.key_pause, SDLK_ESCAPE);
+    b.pause_alt = ParseOptionalKey(cfg.key_pause_2);
     return b;
 }
 
@@ -411,7 +422,7 @@ int main(int argc, char** argv) {
     }
 
     SDL_SetMainReady();
-    // Enable Steam/HIDAPI drivers for DualShock 4, DualSense, Switch Pro, and XInput controllers!
+    // Enable HIDAPI drivers for DualShock 4, DualSense, Switch Pro, and XInput controllers.
     SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI, "1");
     SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_PS4, "1");
     SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_PS5, "1");
@@ -424,8 +435,8 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    // Create initially hidden so we can measure real OS window borders, clamp inside monitor
-    // usable bounds (never overflowing a 1600x900 or smaller display), and apply the exact mode!
+    // Create hidden so we can measure window borders, fit inside monitor usable bounds,
+    // and apply the requested window mode before showing.
     SDL_Window* win = SDL_CreateWindow("Real Racing 3 PC",
                                        SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
                                        1280, 720,
@@ -548,9 +559,8 @@ int main(int argc, char** argv) {
     SDL_GetWindowSizeInPixels(win, &cur_w, &cur_h);
     if (cur_w <= cur_h) cur_w = cur_h + 16;
 
-    // Keep RR3's UI/render height fixed at the monitor's native height (scaled by render_scale)
-    // while dynamically adjusting render width to match the window's exact aspect ratio:
-    // eliminates black bars on any window shape/maximize/fullscreen without scaling UI size!
+    // Keep render height anchored to monitor height (times render_scale) and adjust
+    // width to match the window aspect ratio so there are no black bars or UI scaling shifts.
     int init_disp = SDL_GetWindowDisplayIndex(win);
     if (init_disp < 0) init_disp = 0;
     SDL_Rect native_disp{0, 0, cur_w, cur_h};
@@ -559,7 +569,7 @@ int main(int argc, char** argv) {
     }
     int fixed_render_h = std::max(360, native_disp.h);
 
-    // ---- Core subsystems ----
+    // Core subsystems
     // Prevent stale userdata/.depot caches from shadowing a newly selected RR3 version/data folder
     {
         std::string dep_st;
@@ -665,9 +675,9 @@ int main(int argc, char** argv) {
         bionic.SetMenuUsleepRange(mod_rr3->load_bias + 0x012af0d0ULL, mod_rr3->load_bias + 0x012af130ULL);
     }
     if (known_rr3_14_0_1) {
-        // Enable RR3's built-in Display::SetScreen (0x1476f78) + GuiLayout::SetDimensions (0x11c07a4)
-        // on live window aspect-ratio changes so fullscreen buffers & HUD edges resize cleanly with
-        // zero black bars! (0x12ae40c: cbnz x8, #0x12ae700 (0xb50017a8) -> nop (0xd503201f))
+        // Let RR3 run Display::SetScreen (0x1476f78) and GuiLayout::SetDimensions (0x11c07a4)
+        // on live aspect-ratio changes so buffers and HUD edges match the window.
+        // 0x12ae40c: cbnz x8, #0x12ae700 (0xb50017a8) -> nop (0xd503201f)
         auto* resize_skip = reinterpret_cast<uint32_t*>(mod_rr3->load_bias + 0x12ae40cULL);
         if (*resize_skip == 0xb50017a8u) {
             *resize_skip = 0xd503201fu;
@@ -1031,12 +1041,65 @@ int main(int argc, char** argv) {
                     const float orig_pc = *prop_cov;
 
                     *scene_scale = 1.0f;
+                    // Adjust opponent car LOD mappings (+0x98 body, +0xc8 wheels, +0x128 driver, +0x158 mipmaps)
+                    // on High and Ultra so distant cars keep full 3D models. Each CarLodMapping is
+                    // {int32_t count, pad, int32_t* lod, int32_t* thr} ending with sentinel (lod=7 'H', thr=0)
+                    // from CarLodMapping::Parse (0x11782e4).
+                    struct GuestCarLodMapping {
+                        int32_t count;
+                        int32_t pad;
+                        uint64_t lod_ptr;
+                        uint64_t thr_ptr;
+                    };
+                    auto format_lod_map = [&](uint64_t off) -> std::string {
+                        auto* m = reinterpret_cast<const GuestCarLodMapping*>(dev_cfg + off);
+                        if (m->count < 2 || m->count > 16 || m->lod_ptr < 0x10000ULL || m->thr_ptr < 0x10000ULL) {
+                            return "n/a";
+                        }
+                        const auto* lods = reinterpret_cast<const int32_t*>(m->lod_ptr);
+                        const auto* thrs = reinterpret_cast<const int32_t*>(m->thr_ptr);
+                        if (lods[m->count - 1] != 7 || thrs[m->count - 1] != 0) return "uninit";
+                        std::string s;
+                        for (int32_t i = 0; i < m->count - 1; ++i) {
+                            if (i > 0) s += ' ';
+                            char ch = (lods[i] >= 0 && lods[i] <= 7) ? static_cast<char>('A' + lods[i]) : '?';
+                            s += ch;
+                            s += ':';
+                            s += std::to_string(thrs[i]);
+                        }
+                        return s;
+                    };
+                    auto boost_lod_map = [&](uint64_t off, bool ultra_full_detail) -> bool {
+                        auto* m = reinterpret_cast<GuestCarLodMapping*>(dev_cfg + off);
+                        if (m->count < 2 || m->count > 16 || m->lod_ptr < 0x10000ULL || m->thr_ptr < 0x10000ULL) {
+                            return false;
+                        }
+                        auto* lods = reinterpret_cast<int32_t*>(m->lod_ptr);
+                        auto* thrs = reinterpret_cast<int32_t*>(m->thr_ptr);
+                        if (lods[m->count - 1] != 7 || thrs[m->count - 1] != 0) return false;
+                        const int32_t real_cnt = m->count - 1;
+                        if (ultra_full_detail || real_cnt == 1) {
+                            // Ultra: use the top opponent LOD (lod[0]) at all distances.
+                            thrs[0] = 0;
+                        } else {
+                            // High: extend top LOD distance and floor far cars at lod[1].
+                            thrs[0] = std::max<int32_t>(0, thrs[0] / 4);
+                            thrs[1] = 0;
+                        }
+                        return true;
+                    };
+
+                    const std::string orig_opp_lod = format_lod_map(0x98ULL);
                     if (cfg.quality_preset == QualityPreset::High) {
                         *pix_norm = std::min(*pix_norm, 2);
                         *pix_cm_n = std::min(*pix_cm_n, 8);
                         *pix_cm_h = std::min(*pix_cm_h, 6);
                         *pix_cm_l = std::min(*pix_cm_l, 12);
                         if (*prop_cov > 0.002f) *prop_cov = 0.002f;
+                        boost_lod_map(0x98ULL, false);  // CAR_LOD_MAPPING_OPPONENT
+                        boost_lod_map(0xc8ULL, false);  // CAR_LOD_MAPPING_WHEELS
+                        boost_lod_map(0x128ULL, false); // CAR_LOD_MAPPING_DRIVER
+                        boost_lod_map(0x158ULL, false); // CAR_LOD_MAPPING_MIPMAP_OPPONENTS
                     } else if (cfg.quality_preset == QualityPreset::Ultra) {
                         *pix_norm = 1;
                         *pix_cm_n = std::min(*pix_cm_n, 4);
@@ -1044,12 +1107,20 @@ int main(int argc, char** argv) {
                         *pix_cm_l = std::min(*pix_cm_l, 6);
                         if (*prop_cov > 0.0005f) *prop_cov = 0.0005f;
                         *lemans_hack = 0;
+                        boost_lod_map(0x98ULL, true);   // CAR_LOD_MAPPING_OPPONENT
+                        boost_lod_map(0xc8ULL, true);   // CAR_LOD_MAPPING_WHEELS
+                        boost_lod_map(0x128ULL, true);  // CAR_LOD_MAPPING_DRIVER
+                        boost_lod_map(0x158ULL, true);  // CAR_LOD_MAPPING_MIPMAP_OPPONENTS
                     }
+                    const std::string new_opp_lod = format_lod_map(0x98ULL);
                     std::fprintf(stdout,
                                  "[RR3] DeviceSettings tuned (%s): 3D_SCENE_SCALE %.2f->%.2f, "
-                                 "PIXEL_THRESHOLD %d->%d, PROP_MIN_COVERAGE %.4f->%.4f\n",
+                                 "PIXEL_THRESHOLD %d->%d, PROP_MIN_COVERAGE %.4f->%.4f, "
+                                 "OPP_LOD [%s] -> [%s], WHEELS [%s]\n",
                                  QualityPresetToDisplayName(cfg.quality_preset),
-                                 orig_ss, *scene_scale, orig_pn, *pix_norm, orig_pc, *prop_cov);
+                                 orig_ss, *scene_scale, orig_pn, *pix_norm, orig_pc, *prop_cov,
+                                 orig_opp_lod.c_str(), new_opp_lod.c_str(),
+                                 format_lod_map(0xc8ULL).c_str());
                 }
             }
         }
@@ -1102,7 +1173,7 @@ int main(int argc, char** argv) {
                         *reinterpret_cast<uint8_t*>(cur_scr + 0x78ULL) = pre_resize_hdr;
                     }
                     // Free any pause-blur RT captured during the transitional resize frame
-                    // so MainMenuManager::Render re-captures cleanly at the new viewport on the next frame.
+                    // so MainMenuManager::Render recreates it at the new viewport size next frame.
                     uint64_t scr_vt = *reinterpret_cast<uint64_t*>(cur_scr);
                     uint64_t fn_clear_blur = scr_vt ? *reinterpret_cast<uint64_t*>(scr_vt + 0xa0ULL) : 0;
                     uint64_t blur_rt = *reinterpret_cast<uint64_t*>(cur_scr + 0xd0ULL);

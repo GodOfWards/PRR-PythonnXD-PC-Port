@@ -60,14 +60,15 @@ struct KeyBindings {
     SDL_Keycode throttle = SDLK_w;
     SDL_Keycode throttle_alt = SDLK_UP;
     SDL_Keycode brake = SDLK_s;
-    SDL_Keycode brake_alt = SDLK_DOWN;
+    SDL_Keycode brake_alt = SDLK_SPACE;
     SDL_Keycode steer_left = SDLK_a;
     SDL_Keycode steer_left_alt = SDLK_LEFT;
     SDL_Keycode steer_right = SDLK_d;
     SDL_Keycode steer_right_alt = SDLK_RIGHT;
-    SDL_Keycode handbrake = SDLK_SPACE; // Secondary Brake (S / Space / Down)
     SDL_Keycode camera = SDLK_c;
+    SDL_Keycode camera_alt = SDLK_UNKNOWN;
     SDL_Keycode rear_view = SDLK_v;
+    SDL_Keycode rear_view_alt = SDLK_UNKNOWN;
     SDL_Keycode confirm = SDLK_RETURN;
     SDL_Keycode back = SDLK_ESCAPE;
     SDL_Keycode pause = SDLK_ESCAPE;
@@ -142,7 +143,7 @@ private:
     bool pending_kb_disconnect_ = false;
     int32_t next_pad_dev_id_ = 2000;
 
-    // Keyboard state (track primary and alt keys separately so releasing one never cancels the other)
+    // Track primary and secondary keys separately so releasing one does not drop the other.
     bool key_left_pri_ = false;
     bool key_left_alt_ = false;
     bool key_right_pri_ = false;
@@ -151,7 +152,10 @@ private:
     bool key_throttle_alt_ = false;
     bool key_brake_pri_ = false;
     bool key_brake_alt_ = false;
-    bool key_brake_space_ = false;
+    bool key_camera_pri_ = false;
+    bool key_camera_alt_ = false;
+    bool key_rear_view_pri_ = false;
+    bool key_rear_view_alt_ = false;
     bool key_pause_pri_ = false;
     bool key_pause_alt_ = false;
     float kb_steer_ = 0.0f;

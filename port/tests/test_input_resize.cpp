@@ -676,6 +676,101 @@ void TestConfigQualityVerboseAndDistTools() {
             CHECK(ClearPortRuntimeFolders(prr_cfg.userdata_dir, prr_cfg.work_bins_dir, prr_cfg.readonly_files_dir, cmsg));
             CHECK(!fs::exists(prr_cfg.userdata_dir, ec));
             CHECK(!fs::exists(tmp / "prr_work" / "work_bins", ec));
+
+            // Versioned extraction isolates PRR and stock v14.0.1 under versions/<id>.
+            const fs::path ver_base = tmp / "ver_base";
+            PcConfig vcfg;
+            std::string pid_prr, vmsg;
+            CHECK(ExtractApkToVersionProfile(prr_apk, ver_base, vcfg, pid_prr, vmsg));
+            CHECK(pid_prr == "Project-Resurrection");
+            CHECK(vcfg.active_version == "Project-Resurrection");
+            CHECK(vcfg.online_mode);
+            CHECK(vcfg.readonly_files_dir.empty());
+            CHECK(fs::is_regular_file(ver_base / "versions" / "Project-Resurrection" / "work_bins" / "lib" / "arm64-v8a" / "libRealRacing3.so", ec));
+            fs::create_directories(fs::path(vcfg.userdata_dir) / "doc", ec);
+            { std::ofstream sv(fs::path(vcfg.userdata_dir) / "doc" / "prr.dat"); sv << "PRR_SAVE"; }
+
+            const fs::path stock_apk = R"(d:\Real Racing 3\RR3 v14.0.1_row.apk)";
+            if (fs::is_regular_file(stock_apk, ec)) {
+                std::string pid_stock;
+                CHECK(ExtractApkToVersionProfile(stock_apk, ver_base, vcfg, pid_stock, vmsg));
+                CHECK(pid_stock == "RR3-v14.0.1");
+                CHECK(vcfg.active_version == "RR3-v14.0.1");
+                // PRR save and binaries should still be in place.
+                CHECK(fs::is_regular_file(ver_base / "versions" / "Project-Resurrection" / "userdata" / "doc" / "prr.dat", ec));
+                auto profiles = ListVersionProfiles(ver_base);
+                CHECK(profiles.size() == 2);
+                // Switch back to PRR.
+                CHECK(LoadVersionProfileMeta(ver_base, "Project-Resurrection", vcfg));
+                CHECK(vcfg.active_version == "Project-Resurrection");
+                CHECK(fs::is_regular_file(fs::path(vcfg.userdata_dir) / "doc" / "prr.dat", ec));
+                // Delete RR3-v14.0.1 while keeping PRR intact.
+                CHECK(DeleteVersionProfile(ver_base, "RR3-v14.0.1", {}, vmsg));
+                CHECK(!fs::exists(ver_base / "versions" / "RR3-v14.0.1", ec));
+                CHECK(fs::is_regular_file(ver_base / "versions" / "Project-Resurrection" / "userdata" / "doc" / "prr.dat", ec));
+            }
+            // Verify DetectInstalledGameVersion reads APK manifest versionName + active_version fallback
+            {
+                PcConfig vc;
+                vc.apk_path = R"(d:\Real Racing 3\RR3 v14.0.1_row.apk)";
+                if (fs::is_regular_file(vc.apk_path, ec)) {
+                    CHECK(DetectInstalledGameVersion(vc) == "14.0.1");
+                }
+                const fs::path apk76 = R"(d:\Real Racing 3\Real_Racing_3_7.6.0-ROW_[min4.1(16)][targ9(28)][ES2.0][ARMv7-8].apk)";
+                if (fs::is_regular_file(apk76, ec)) {
+                    vc.apk_path = apk76.string();
+                    CHECK(DetectInstalledGameVersion(vc) == "7.6.0");
+                }
+                vc.apk_path.clear();
+                vc.active_version = "RR3-v7.6.0-Premium";
+                CHECK(DetectInstalledGameVersion(vc) == "7.6.0");
+            }
+        }
+
+        // Secondary keybinding INI roundtrip (incl. cleared "None" secondary & legacy key_handbrake migration)
+        {
+            const fs::path kb_ini = tmp / "keybinds_v131.ini";
+            PcConfig kc;
+            kc.key_throttle = "I";
+            kc.key_throttle_2 = "Up";
+            kc.key_brake = "K";
+            kc.key_brake_2 = "";
+            kc.key_camera_2 = "Tab";
+            kc.key_rear_view_2 = "B";
+            kc.key_pause_2 = "";
+            CHECK(SaveConfig(kb_ini, kc));
+            PcConfig loaded = LoadConfig(kb_ini);
+            CHECK(loaded.key_throttle == "I" && loaded.key_throttle_2 == "Up");
+            CHECK(loaded.key_brake == "K" && loaded.key_brake_2.empty());
+            CHECK(loaded.key_camera_2 == "Tab" && loaded.key_rear_view_2 == "B");
+            CHECK(loaded.key_pause_2.empty());
+
+            // Legacy v1.3.0 INI with key_handbrake migrates into key_brake_2
+            const fs::path leg_ini = tmp / "legacy_v130.ini";
+            {
+                std::ofstream f(leg_ini);
+                f << "[input]\nkey_brake=S\nkey_handbrake=Left Shift\n";
+            }
+            PcConfig mig = LoadConfig(leg_ini);
+            CHECK(mig.key_brake == "S" && mig.key_brake_2 == "Left Shift");
+
+            // PcInput secondary keys: camera_alt / rear_view_alt work, and SDLK_UNKNOWN never triggers
+            PcInput sec_in;
+            sec_in.Init(loaded);
+            KeyBindings sb;
+            sb.camera = SDLK_c;
+            sb.camera_alt = SDLK_TAB;
+            sb.rear_view = SDLK_v;
+            sb.rear_view_alt = SDLK_UNKNOWN;
+            sb.brake = SDLK_k;
+            sb.brake_alt = SDLK_UNKNOWN;
+            sec_in.SetBindings(sb);
+            sec_in.SetKeyState(SDLK_UNKNOWN, true);
+            sec_in.UpdateFrame(0.016f);
+            CHECK(!sec_in.HasAnyKeyboardDriveInput());
+            sec_in.SetKeyState(SDLK_TAB, true);
+            sec_in.UpdateFrame(0.016f);
+            CHECK(sec_in.HasAnyKeyboardDriveInput());
         }
 
         // Verify EnsureDepotOverlayConsistent clears stale mismatched userdata/.depot cache while keeping doc/ saves

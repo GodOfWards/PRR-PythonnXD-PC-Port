@@ -114,7 +114,9 @@ void PcInput::ResetAllInputs() {
     key_left_pri_ = key_left_alt_ = false;
     key_right_pri_ = key_right_alt_ = false;
     key_throttle_pri_ = key_throttle_alt_ = false;
-    key_brake_pri_ = key_brake_alt_ = key_brake_space_ = false;
+    key_brake_pri_ = key_brake_alt_ = false;
+    key_camera_pri_ = key_camera_alt_ = false;
+    key_rear_view_pri_ = key_rear_view_alt_ = false;
     key_pause_pri_ = key_pause_alt_ = false;
     kb_steer_ = kb_throttle_ = kb_brake_ = 0.0f;
     kb_buttons.fill(false);
@@ -139,6 +141,7 @@ void PcInput::OnMouseClick() {
 }
 
 void PcInput::SetKeyState(SDL_Keycode key, bool down) {
+    if (key == SDLK_UNKNOWN) return;
     if (key == keys_.steer_left) key_left_pri_ = down;
     if (key == keys_.steer_left_alt) key_left_alt_ = down;
     if (key == keys_.steer_left || key == keys_.steer_left_alt) {
@@ -157,20 +160,23 @@ void PcInput::SetKeyState(SDL_Keycode key, bool down) {
     }
     if (key == keys_.brake) key_brake_pri_ = down;
     if (key == keys_.brake_alt) key_brake_alt_ = down;
-    if (key == keys_.handbrake) key_brake_space_ = down;
-    if (key == keys_.brake || key == keys_.brake_alt || key == keys_.handbrake) {
-        bool braking = (key_brake_pri_ || key_brake_alt_ || key_brake_space_);
+    if (key == keys_.brake || key == keys_.brake_alt) {
+        bool braking = (key_brake_pri_ || key_brake_alt_);
         kb_buttons[static_cast<size_t>(Rr3Button::L2)] = braking;
         kb_buttons[static_cast<size_t>(Rr3Button::X)] = braking;
         if (key == SDLK_DOWN) kb_buttons[static_cast<size_t>(Rr3Button::DpadDown)] = down;
     }
-    if (key == keys_.camera) {
+    if (key == keys_.camera) key_camera_pri_ = down;
+    if (key == keys_.camera_alt) key_camera_alt_ = down;
+    if (key == keys_.camera || key == keys_.camera_alt) {
         // [Android Gamepad Extended]: camera = button 3 (Y)
-        kb_buttons[static_cast<size_t>(Rr3Button::Y)] = down;
+        kb_buttons[static_cast<size_t>(Rr3Button::Y)] = (key_camera_pri_ || key_camera_alt_);
     }
-    if (key == keys_.rear_view) {
-        // [Android Gamepad Extended]: rear_view = button 4 (L1) — pure Look Back without menu Back side-effect
-        kb_buttons[static_cast<size_t>(Rr3Button::L1)] = down;
+    if (key == keys_.rear_view) key_rear_view_pri_ = down;
+    if (key == keys_.rear_view_alt) key_rear_view_alt_ = down;
+    if (key == keys_.rear_view || key == keys_.rear_view_alt) {
+        // Button 4 (L1) triggers look back in race without acting as menu Back.
+        kb_buttons[static_cast<size_t>(Rr3Button::L1)] = (key_rear_view_pri_ || key_rear_view_alt_);
     }
     if (key == keys_.confirm) {
         kb_buttons[static_cast<size_t>(Rr3Button::A)] = down;
@@ -178,12 +184,12 @@ void PcInput::SetKeyState(SDL_Keycode key, bool down) {
     if (key == keys_.pause) key_pause_pri_ = down;
     if (key == keys_.pause_alt) key_pause_alt_ = down;
     if (key == keys_.pause || key == keys_.pause_alt) {
-        // [Android Gamepad Extended]: pause = button 13 (Start) pauses/resumes in-race cleanly
+        // Button 13 (Start) pauses and resumes during a race.
         kb_buttons[static_cast<size_t>(Rr3Button::Start)] = (key_pause_pri_ || key_pause_alt_);
     }
     if (key == keys_.back) {
-        // Android KEYCODE_BACK = 4: navigates Back in menus, verified no-op in-race (0x13cf200: ret),
-        // so Esc safely pauses in-race (via Start) AND navigates Back in menus (via KEYCODE_BACK)!
+        // Android KEYCODE_BACK (4) goes back in menus and is a no-op during races (0x13cf200: ret),
+        // so Escape can pause in-race via Start and navigate back in menus.
         pending_android_keys_.emplace_back(4, down);
     }
     if (key == keys_.select_btn) {
@@ -251,8 +257,8 @@ void PcInput::ProcessEvent(const SDL_Event& e) {
             // [Android Gamepad Extended] (joystick_config.txt:382-399):
             //   accel     = A (0), RT (axis 5), R2 (7)
             //   brake     = X (2), LT (axis 4), L2 (6)
-            //   rear_view = B (1), L1 (4)  <- map Right Bumper (RB / R1) + B/Circle here!
-            //   camera    = Y (3), R1 (5)  <- map Left Bumper  (LB / L1) + Y/Triangle here!
+            //   rear_view = B (1), L1 (4)  -> RB / R1 + B / Circle
+            //   camera    = Y (3), R1 (5)  -> LB / L1 + Y / Triangle
             //   steering  = Left Stick (axis 0) + D-Pad Left/Right (8/9)
             case SDL_CONTROLLER_BUTTON_A: set_b(Rr3Button::A); break;             // Xbox A / PS Cross -> Throttle + Select
             case SDL_CONTROLLER_BUTTON_B: set_b(Rr3Button::B); break;             // Xbox B / PS Circle -> Look Back + Back
@@ -278,7 +284,7 @@ void PcInput::UpdateFrame(float dt_sec) {
     bool left = key_left_pri_ || key_left_alt_;
     bool right = key_right_pri_ || key_right_alt_;
     bool throttle = key_throttle_pri_ || key_throttle_alt_;
-    bool brake = key_brake_pri_ || key_brake_alt_ || key_brake_space_;
+    bool brake = key_brake_pri_ || key_brake_alt_;
     float target_steer = (right ? 1.0f : 0.0f) - (left ? 1.0f : 0.0f);
     if (target_steer != 0.0f) {
         // Faster snap when reversing steering direction across center.
@@ -307,10 +313,9 @@ void PcInput::DispatchToGuest(CpuRuntime& cpu, ElfLoader& loader, FakeJvm& jvm, 
     const uint64_t fn_kdown = loader.FindExport("Java_com_firemint_realracing_MainActivity_onKeyPressed");
     const uint64_t fn_kup   = loader.FindExport("Java_com_firemint_realracing_MainActivity_onKeyReleased");
 
-    // 1. Lazily announce virtual keyboard controller only once driving/gamepad keys are actually used,
-    // and cleanly disconnect it on menu mouse clicks when no physical gamepad is connected.
-    // Prevents RR3 (including v7.6.0 and other builds) from displaying controller joystick overlays
-    // or gamepad cursors on startup/menus when no controller is attached.
+    // Announce the virtual keyboard controller only after a driving key is pressed,
+    // and disconnect it on menu mouse clicks when no physical gamepad is attached.
+    // This keeps RR3 from showing gamepad overlays or cursors on startup.
     if (pending_kb_disconnect_ && kb_announced_ && fn_disc && cm_cls) {
         cpu.CallGuest(fn_disc, {env_ptr, cm_cls, static_cast<uint64_t>(kKeyboardDeviceId)});
         kb_announced_ = false;

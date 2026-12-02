@@ -3,8 +3,9 @@
 #include <filesystem>
 #include <string>
 
-inline constexpr const char* kPortVersion = "1.3.0";
+inline constexpr const char* kPortVersion = "1.3.1";
 inline constexpr const char* kGithubRepoSlug = "PythonnXD/Real-Racing-3-PC-Port";
+inline constexpr const char* kDonationUrl = "https://buymeacoffee.com/paithon_xd";
 
 enum class WindowMode {
     Windowed,
@@ -45,16 +46,23 @@ struct PcConfig {
     float steer_ramp_rate = 4.5f;
     float steer_return_rate = 7.0f;
     std::string key_throttle = "W";
+    std::string key_throttle_2 = "Up";
     std::string key_brake = "S";
+    std::string key_brake_2 = "Space";
     std::string key_left = "A";
+    std::string key_left_2 = "Left";
     std::string key_right = "D";
-    std::string key_handbrake = "Space"; // Secondary Brake key
+    std::string key_right_2 = "Right";
     std::string key_camera = "C";
+    std::string key_camera_2;
     std::string key_rear_view = "V";
+    std::string key_rear_view_2;
     std::string key_confirm = "Return";
     std::string key_back = "Escape";
     std::string key_pause = "Escape";
+    std::string key_pause_2 = "P";
     // Paths (empty = auto-resolved portably relative to executable / dev workspace)
+    std::string active_version; // Optional version profile folder under <base>/versions/<active_version>/
     std::string apk_path;
     std::string readonly_files_dir;
     std::string userdata_dir;
@@ -85,6 +93,7 @@ bool IsVerboseLogging();
 
 // Portable path resolution (works in both standalone release folder and dev port/build/ tree).
 std::filesystem::path GetExecutableDir();
+std::filesystem::path GetPortBaseDir();
 std::filesystem::path ResolveDefaultConfigPath();
 void ApplyPortableDefaultPaths(PcConfig& cfg);
 

@@ -37,33 +37,33 @@
 
 namespace {
 
-// ---- Theme Palette Tokens (Flat Solid Colors — No Gradients) ----
-constexpr COLORREF kColSidebar     = RGB(15, 15, 16);    // #0F0F10 deepest rail
+// Theme colors (solid fills, no gradients)
+constexpr COLORREF kColSidebar     = RGB(15, 15, 16);    // #0F0F10 sidebar rail
 constexpr COLORREF kColBg          = RGB(20, 20, 21);    // #141415 main pane
-constexpr COLORREF kColCard        = RGB(26, 26, 28);    // #1A1A1C grouped surface
+constexpr COLORREF kColCard        = RGB(26, 26, 28);    // #1A1A1C card surface
 constexpr COLORREF kColRaised      = RGB(35, 35, 38);    // #232326 controls / inputs
-constexpr COLORREF kColRaisedHov   = RGB(45, 45, 49);    // #2D2D31 hover step
-constexpr COLORREF kColRaisedPress = RGB(30, 30, 33);    // #1E1E21 press step
-constexpr COLORREF kColSegActive   = RGB(52, 52, 57);    // #343439 elevated active segment
-constexpr COLORREF kColAccent      = RGB(47, 129, 247);  // #2F81F7 restrained RR3 cobalt
+constexpr COLORREF kColRaisedHov   = RGB(45, 45, 49);    // #2D2D31 hover
+constexpr COLORREF kColRaisedPress = RGB(30, 30, 33);    // #1E1E21 pressed
+constexpr COLORREF kColSegActive   = RGB(52, 52, 57);    // #343439 active segment
+constexpr COLORREF kColAccent      = RGB(47, 129, 247);  // #2F81F7 accent blue
 constexpr COLORREF kColAccentHov   = RGB(68, 147, 248);  // #4493F8
-constexpr COLORREF kColGreen       = RGB(76, 195, 138);  // #4CC38A toned positive
-constexpr COLORREF kColAmber       = RGB(229, 164, 59);  // #E5A43B toned warning
-constexpr COLORREF kColRed         = RGB(229, 72, 77);   // #E5484D toned error
-constexpr COLORREF kColText        = RGB(237, 237, 237); // #EDEDED primary
-constexpr COLORREF kColSecondary   = RGB(161, 161, 166); // #A1A1A6 secondary
-constexpr COLORREF kColMuted       = RGB(122, 122, 129); // #7A7A81 muted
+constexpr COLORREF kColGreen       = RGB(76, 195, 138);  // #4CC38A ok
+constexpr COLORREF kColAmber       = RGB(229, 164, 59);  // #E5A43B warning
+constexpr COLORREF kColRed         = RGB(229, 72, 77);   // #E5484D error
+constexpr COLORREF kColText        = RGB(237, 237, 237); // #EDEDED primary text
+constexpr COLORREF kColSecondary   = RGB(161, 161, 166); // #A1A1A6 secondary text
+constexpr COLORREF kColMuted       = RGB(122, 122, 129); // #7A7A81 muted text
 
-// Alternate flat palette (exact anchor hexes: #ff0045, #06053b, #eda7ba, #d924d5, #3f4750 + flat blush tints)
-constexpr COLORREF kAltCrimson     = RGB(255, 0, 69);    // #ff0045 Teto red accent
-constexpr COLORREF kAltNavy        = RGB(6, 5, 59);      // #06053b crisp ink
-constexpr COLORREF kAltPink        = RGB(237, 167, 186); // #eda7ba signature sakura pink
-constexpr COLORREF kAltMagenta     = RGB(217, 36, 213);  // #d924d5 playful hover/listening accent
-constexpr COLORREF kAltSlate       = RGB(63, 71, 80);    // #3f4750 uniform slate / secondary ink
-constexpr COLORREF kAltBlushBg     = RGB(251, 232, 238); // #FBE8EE airy sakura canvas
-constexpr COLORREF kAltBlushCard   = RGB(255, 248, 250); // #FFF8FA crisp uniform-white cards
-constexpr COLORREF kAltBlushCtrl   = RGB(246, 217, 226); // #F6D9E2 recessed flat controls/inputs
-constexpr COLORREF kAltBlushCtrlHv = RGB(240, 194, 209); // #F0C2D1 control hover step
+// Alternate palette (#ff0045, #06053b, #eda7ba, #d924d5, #3f4750 + blush tints)
+constexpr COLORREF kAltCrimson     = RGB(255, 0, 69);    // #ff0045 red accent
+constexpr COLORREF kAltNavy        = RGB(6, 5, 59);      // #06053b primary text
+constexpr COLORREF kAltPink        = RGB(237, 167, 186); // #eda7ba pink rail
+constexpr COLORREF kAltMagenta     = RGB(217, 36, 213);  // #d924d5 hover / listening accent
+constexpr COLORREF kAltSlate       = RGB(63, 71, 80);    // #3f4750 secondary text
+constexpr COLORREF kAltBlushBg     = RGB(251, 232, 238); // #FBE8EE main background
+constexpr COLORREF kAltBlushCard   = RGB(255, 248, 250); // #FFF8FA cards
+constexpr COLORREF kAltBlushCtrl   = RGB(246, 217, 226); // #F6D9E2 controls / inputs
+constexpr COLORREF kAltBlushCtrlHv = RGB(240, 194, 209); // #F0C2D1 control hover
 
 struct ThemePalette {
     bool alt = false;
@@ -113,10 +113,8 @@ struct ThemePalette {
     static ThemePalette Make(bool use_alt) {
         ThemePalette p;
         if (!use_alt) return p;
-        // Flat Kasane Teto pink & red theme (60-30-10 flat hierarchy, NO gradients):
-        // #eda7ba sakura pink sidebar & titlebar, #FBE8EE soft blush canvas, #FFF8FA crisp uniform cards,
-        // #ff0045 Teto red focal accents (active tab, active segment, ON toggles, Play),
-        // #06053b deep navy ink, #3f4750 muted slate, #d924d5 magenta interactive hover/listening pop.
+        // Alternate pink/red theme: pink rail and titlebar, light blush background,
+        // white cards, red accents, dark navy text, slate labels, magenta hover.
         p.alt = true;
         p.caption = kAltPink;
         p.sidebar = kAltPink;
@@ -234,19 +232,19 @@ constexpr AnisoChoice kAnisoChoices[] = {
     {L"16x", 16},
 };
 
-struct KeyBindSlot {
+struct KeyActionRow {
     const wchar_t* label;
-    std::string PcConfig::* field;
+    std::string PcConfig::* primary;
+    std::string PcConfig::* secondary;
 };
-const KeyBindSlot kKeySlots[] = {
-    {L"Throttle",  &PcConfig::key_throttle},
-    {L"Brake",     &PcConfig::key_brake},
-    {L"Alt brake", &PcConfig::key_handbrake},
-    {L"Steer left",&PcConfig::key_left},
-    {L"Steer right",&PcConfig::key_right},
-    {L"Camera",    &PcConfig::key_camera},
-    {L"Look back", &PcConfig::key_rear_view},
-    {L"Pause",     &PcConfig::key_pause},
+const KeyActionRow kKeyActions[] = {
+    {L"Throttle",    &PcConfig::key_throttle,  &PcConfig::key_throttle_2},
+    {L"Brake",       &PcConfig::key_brake,     &PcConfig::key_brake_2},
+    {L"Steer left",  &PcConfig::key_left,      &PcConfig::key_left_2},
+    {L"Steer right", &PcConfig::key_right,     &PcConfig::key_right_2},
+    {L"Camera",      &PcConfig::key_camera,    &PcConfig::key_camera_2},
+    {L"Look back",   &PcConfig::key_rear_view, &PcConfig::key_rear_view_2},
+    {L"Pause",       &PcConfig::key_pause,     &PcConfig::key_pause_2},
 };
 
 enum class HitKind {
@@ -258,6 +256,7 @@ enum class HitKind {
     DropFps,
     DropScale,
     DropAniso,
+    DropVersion,
     ToggleVsync,
     ToggleMenuFps,
     ToggleVerbose,
@@ -265,16 +264,19 @@ enum class HitKind {
     ToggleDiscordRpc,
     KeyBind,
     BtnResetKeys,
+    BtnOpenVersionDir,
+    BtnDeleteVersion,
     BtnBrowseApk,
     BtnExtractApk,
     BtnBrowseData,
-    BtnClearData,
     BtnImportSave,
     BtnExportSave,
     BtnOpenSaveDir,
     ToggleAutoUpdate,
     BtnCheckUpdate,
     BtnOpenUpdate,
+    BtnAboutGithub,
+    BtnAboutDonate,
     BtnPlay,
     BtnSave,
     BtnReset,
@@ -460,7 +462,7 @@ void DrawNavIcon(Gdiplus::Graphics& g, int tab, float cx, float cy, float scale,
         Gdiplus::SolidBrush dot(col);
         g.FillEllipse(&dot, cx + 2.2f * s, cy - 1.8f * s, 1.8f * s, 1.8f * s);
         g.FillEllipse(&dot, cx + 4.2f * s, cy + 0.2f * s, 1.8f * s, 1.8f * s);
-    } else {
+    } else if (tab == 3) {
         // Files & saves (folder)
         Gdiplus::PointF pts[6] = {
             {cx - 7.0f * s, cy - 5.0f * s},
@@ -471,6 +473,12 @@ void DrawNavIcon(Gdiplus::Graphics& g, int tab, float cx, float cy, float scale,
             {cx - 7.0f * s, cy + 5.5f * s},
         };
         g.DrawPolygon(&pen, pts, 6);
+    } else {
+        // About (info circle)
+        g.DrawEllipse(&pen, cx - 6.8f * s, cy - 6.8f * s, 13.6f * s, 13.6f * s);
+        Gdiplus::SolidBrush dot(col);
+        g.FillEllipse(&dot, cx - 1.0f * s, cy - 4.0f * s, 2.0f * s, 2.0f * s);
+        g.DrawLine(&pen, cx, cy - 0.6f * s, cx, cy + 3.8f * s);
     }
 }
 
@@ -483,6 +491,7 @@ std::string VkToSdlKeyName(WPARAM vk, LPARAM lparam) {
         case VK_ESCAPE:  return "Escape";
         case VK_TAB:     return "Tab";
         case VK_BACK:    return "Backspace";
+        case VK_DELETE:  return "Delete";
         case VK_UP:      return "Up";
         case VK_DOWN:    return "Down";
         case VK_LEFT:    return "Left";
@@ -645,7 +654,7 @@ bool CaptureWindowToPng(HWND hwnd, const std::filesystem::path& out_png) {
     return saved;
 }
 
-// ---- Custom Rounded Dark Dropdown Popup (zero Win95 square combo frames) ----
+// Custom rounded dropdown popup (avoids default Win32 combo box chrome)
 struct PopupState {
     std::vector<std::wstring> items;
     int selected = 0;
@@ -848,7 +857,7 @@ int ShowCustomDropdown(HWND owner, HINSTANCE hinst, UINT dpi, RECT anchor_client
     return st.chosen;
 }
 
-// ---- Custom Dark GDI+ Update Pop-Up (Download, Progress Bar, Auto-Install & Self-Replace) ----
+// GDI+ update popup (download, progress bar, install, self-replace)
 enum class UpdatePopupResult {
     Later,
     SkipVersion,
@@ -1310,11 +1319,13 @@ public:
     PcConfig cfg;
     GameDataStatus data_status;
 
-    int active_tab = 0; // 0=Display, 1=Graphics, 2=Controls, 3=Files & saves
+    int active_tab = 0; // 0=Display, 1=Graphics, 2=Controls, 3=Files & saves, 4=About
     int res_idx = 0;
     int fps_idx = 0;
     int scale_idx = 1;
     int aniso_idx = 3;
+    std::vector<VersionProfileInfo> version_profiles;
+    int version_idx = 0;
 
     int listening_key_slot = -1;
     HitKind hover_kind = HitKind::None;
@@ -1331,7 +1342,7 @@ public:
     std::unique_ptr<Gdiplus::Bitmap> bmp_teto_full;
     std::unique_ptr<Gdiplus::Bitmap> bmp_teto_pear;
 
-    // Smooth interruptible springs (zero idle CPU; timer stops when settled)
+    // UI springs (animation timer stops once settled)
     SpringState sp_nav_y;
     SpringState sp_winmode;
     SpringState sp_quality;
@@ -1546,18 +1557,50 @@ public:
         ed_custom_w = mk_edit(IDC_EDIT_CUSTOM_W, 608, 138, 52, 18, h_mono_font, ES_NUMBER | ES_CENTER);
         ed_custom_h = mk_edit(IDC_EDIT_CUSTOM_H, 682, 138, 52, 18, h_mono_font, ES_NUMBER | ES_CENTER);
 
-        // Tab 2 steering rates (aligned cleanly to the two keybind columns)
-        ed_ramp   = mk_edit(IDC_EDIT_RAMP,   440, 108, 50, 18, h_mono_font, ES_CENTER);
-        ed_return = mk_edit(IDC_EDIT_RETURN, 700, 108, 50, 18, h_mono_font, ES_CENTER);
+        // Tab 2 steering rates (compact 46px card at y=88..134)
+        ed_ramp   = mk_edit(IDC_EDIT_RAMP,   440, 102, 50, 18, h_mono_font, ES_CENTER);
+        ed_return = mk_edit(IDC_EDIT_RETURN, 700, 102, 50, 18, h_mono_font, ES_CENTER);
 
-        // Tab 3 game paths
-        ed_apk  = mk_edit(IDC_EDIT_APK,  358, 134, 232, 18, h_ui_font);
-        ed_data = mk_edit(IDC_EDIT_DATA, 358, 186, 312, 18, h_ui_font);
+        // Tab 3 game paths (Group 1 rows 1 & 2 at y=140..190 and y=190..240)
+        ed_apk  = mk_edit(IDC_EDIT_APK,  358, 156, 232, 18, h_ui_font);
+        ed_data = mk_edit(IDC_EDIT_DATA, 358, 206, 312, 18, h_ui_font);
 
+        RefreshVersionProfiles();
         SyncIndicesFromConfig();
         PopulateEditsFromConfig();
         SnapSprings();
         UpdateTabVisibility();
+    }
+
+    void RefreshVersionProfiles() {
+        version_profiles = ListVersionProfiles(GetPortBaseDir());
+        if (version_profiles.empty()) {
+            VersionProfileInfo cur;
+            cur.id = cfg.active_version;
+            cur.display_name = cfg.active_version.empty() ? "Default" : cfg.active_version;
+            cur.userdata_dir = cfg.userdata_dir;
+            cur.work_bins_dir = cfg.work_bins_dir;
+            cur.is_legacy = cfg.active_version.empty();
+            version_profiles.push_back(std::move(cur));
+        }
+        version_idx = 0;
+        for (size_t i = 0; i < version_profiles.size(); ++i) {
+            if (version_profiles[i].id == cfg.active_version) {
+                version_idx = static_cast<int>(i);
+                return;
+            }
+        }
+        // Active version not yet on disk: show it as first entry
+        if (!cfg.active_version.empty()) {
+            VersionProfileInfo cur;
+            cur.id = cfg.active_version;
+            cur.display_name = cfg.active_version;
+            cur.root_dir = GetPortBaseDir() / "versions" / cfg.active_version;
+            cur.userdata_dir = cfg.userdata_dir;
+            cur.work_bins_dir = cfg.work_bins_dir;
+            version_profiles.insert(version_profiles.begin(), std::move(cur));
+            version_idx = 0;
+        }
     }
 
     void SyncIndicesFromConfig() {
@@ -1728,10 +1771,10 @@ public:
         g.Restore(gs);
     }
 
-    // Physical keycap button for Controls tab (signature detail)
+    // Keycap-style button for key bindings in the Controls tab
     void DrawKeycapButton(Gdiplus::Graphics& g, const Gdiplus::Font& font,
                           int x, int y, int w, int h, const wchar_t* text,
-                          HitKind kind, int idx, bool listening) {
+                          HitKind kind, int idx, bool listening, bool muted_empty = false) {
         AddZone(x, y, w, h, kind, idx);
         bool hov = IsHovered(kind, idx);
         bool prs = IsPressed(kind, idx);
@@ -1762,7 +1805,9 @@ public:
             g.DrawLine(&top, fx + Sf(6.0f), fy + 1.0f, fx + fw - Sf(6.0f), fy + 1.0f);
         }
 
-        Gdiplus::SolidBrush br_t(ToGdip(listening ? (pal.alt ? RGB(255, 255, 255) : RGB(248, 215, 134)) : pal.ctrl_text));
+        COLORREF txt_col = listening ? (pal.alt ? RGB(255, 255, 255) : RGB(248, 215, 134))
+                                     : (muted_empty ? pal.card_sub : pal.ctrl_text);
+        Gdiplus::SolidBrush br_t(ToGdip(txt_col));
         Gdiplus::StringFormat sf;
         sf.SetAlignment(Gdiplus::StringAlignmentCenter);
         sf.SetLineAlignment(Gdiplus::StringAlignmentCenter);
@@ -1793,7 +1838,7 @@ public:
         sf.SetLineAlignment(Gdiplus::StringAlignmentCenter);
         g.DrawString(text, -1, &font, Gdiplus::RectF(fx + Sf(12.0f), fy, fw - Sf(32.0f), fh), &sf, &br_t);
 
-        // Crisp 1.5px chevron
+        // Dropdown chevron
         float cx = fx + fw - Sf(16.0f);
         float cy = fy + fh * 0.5f;
         float sc = static_cast<float>(dpi) / 96.0f;
@@ -1962,7 +2007,7 @@ public:
                          fmt ? fmt : &sf_left, &b);
         };
 
-        // ---- Main Background & Left Rail ----
+        // Main background and left rail
         Gdiplus::SolidBrush br_bg(ToGdip(pal.bg));
         g.FillRectangle(&br_bg, 0, 0, cw, ch);
 
@@ -1972,19 +2017,19 @@ public:
         g.DrawLine(&rail_div, Sf(static_cast<float>(kSidebarW)), 0.0f,
                    Sf(static_cast<float>(kSidebarW)), static_cast<float>(ch));
 
-        // ---- Sidebar Brand ----
+        // Sidebar title and version
         if (h_icon_large) {
-            DrawIconEx(mem_dc, S(20), S(20), h_icon_large, S(40), S(40), 0, nullptr, DI_NORMAL);
+            DrawIconEx(mem_dc, S(20), S(18), h_icon_large, S(40), S(40), 0, nullptr, DI_NORMAL);
         }
-        draw_txt(72, 20, 132, 22, L"Real Racing 3", f_brand, br_text);
-        std::wstring ver_sub = L"v" + Utf8ToWide(effective_version) + L" · Win64";
-        draw_txt(72, 42, 132, 18, ver_sub.c_str(), f_mono, br_mut);
+        draw_txt(72, 18, 132, 22, L"Real Racing 3", f_brand, br_text);
+        std::wstring ver_sub = L"v" + Utf8ToWide(effective_version);
+        draw_txt(72, 40, 132, 18, ver_sub.c_str(), f_mono, br_mut);
 
-        // ---- Sidebar Navigation (4 clean 36px rows, 4px gap) ----
-        const wchar_t* nav_labels[] = {L"Display", L"Graphics", L"Controls", L"Files & saves"};
-        const int nav_top = 84;
-        const int nav_h = 36;
-        const int nav_step = 40;
+        // Sidebar navigation (5 rows at 32px height, 3px gap -> y=74..246)
+        const wchar_t* nav_labels[] = {L"Display", L"Graphics", L"Controls", L"Files & saves", L"About"};
+        const int nav_top = 74;
+        const int nav_h = 32;
+        const int nav_step = 35;
 
         // Animated active row pill
         {
@@ -1999,10 +2044,10 @@ public:
             }
             // 3px accent selection indicator
             Gdiplus::SolidBrush ind(ToGdip(pal.nav_ind));
-            FillRoundRect(g, Sf(12.0f), ay + Sf(9.0f), Sf(3.0f), Sf(18.0f), Sf(1.5f), ind);
+            FillRoundRect(g, Sf(12.0f), ay + Sf(7.0f), Sf(3.0f), Sf(18.0f), Sf(1.5f), ind);
         }
 
-        for (int i = 0; i < 4; ++i) {
+        for (int i = 0; i < 5; ++i) {
             int ry = nav_top + i * nav_step;
             AddZone(12, ry, kSidebarW - 24, nav_h, HitKind::Nav, i);
             bool active = (active_tab == i);
@@ -2024,7 +2069,7 @@ public:
             draw_txt(50, ry, kSidebarW - 68, nav_h, nav_labels[i], active ? f_body_semi : f_body, tbr);
         }
 
-        // ---- Action Rail (Default: sidebar bottom-left; Alternate theme: right footer + dedicated bottom-left art) ----
+        // Bottom actions (default: bottom-left rail; alt theme: right footer + bottom-left art)
         const bool ready = data_status.CanLaunch();
         if (!IsAltTheme()) {
             if (latest_release.update_available) {
@@ -2043,10 +2088,10 @@ public:
         } else {
             if (latest_release.update_available) {
                 std::wstring up_lbl = L"Update v" + Utf8ToWide(latest_release.latest_version);
-                DrawButton(g, f_sub_semi, 16, 250, kSidebarW - 32, 26, up_lbl.c_str(),
+                DrawButton(g, f_sub_semi, 16, 254, kSidebarW - 32, 26, up_lbl.c_str(),
                            HitKind::BtnOpenUpdate, 0, false, true);
             }
-            // Dedicated bottom-left space (y=286..600) with zero overlap on any element
+            // Bottom-left area (y=286..600) kept clear of nav items and buttons
             if (bmp_teto_full) {
                 const int mx = 42;
                 const int my = 290;
@@ -2080,7 +2125,7 @@ public:
             DrawButton(g, f_body_semi, kContentX + 414, 558, 114, 34, L"Play",  HitKind::BtnPlay, 0, true);
         }
 
-        // ---- Right Content Header ----
+        // Page header
         draw_txt(kContentX, 22, 260, 28, nav_labels[active_tab], f_page_title, br_text);
         if (!status_toast.empty()) {
             COLORREF tcol = (pal.alt && status_toast_col == kColSecondary) ? kAltCrimson : status_toast_col;
@@ -2088,7 +2133,7 @@ public:
             draw_txt(kContentX + 240, 24, kContentW - 240, 24, status_toast.c_str(), f_sub_semi, br_toast, &sf_right);
         }
 
-        // ---- Active Pane ----
+        // Active tab body
         if (active_tab == 0) {
             // Group 1: Windowing (2 rows x 52px = 104px, y=68..172)
             DrawGroupedContainer(g, kContentX, 68, kContentW, 104, {120});
@@ -2120,7 +2165,7 @@ public:
             draw_txt(kContentX + 16, 318, 280, 18, L"Remove the 30 FPS menu limit", f_sub, br_card_sub);
             DrawToggleSwitch(g, kContentX + kContentW - 60, 306, sp_menu_fps.val, HitKind::ToggleMenuFps);
 
-            // Quiet in-game shortcuts with crisp keycaps
+            // In-game shortcut hints
             DrawMiniKeycap(g, f_mono, kContentX, 368, 34, L"F10");
             draw_txt(kContentX + 42, 368, 148, 22, L"Cycle window mode", f_sub, pal.alt ? br_text : br_mut);
             DrawMiniKeycap(g, f_mono, kContentX + 206, 368, 34, L"F11");
@@ -2153,110 +2198,183 @@ public:
             DrawToggleSwitch(g, kContentX + kContentW - 60, 370, sp_discord_rpc.val, HitKind::ToggleDiscordRpc);
         } else if (active_tab == 2) {
             // Section: Keyboard
-            draw_txt(kContentX, 64, 200, 20, L"Keyboard", f_sub_semi, pal.alt ? br_text : br_sec);
-            DrawButton(g, f_sub, kContentX + kContentW - 92, 58, 92, 26, L"Reset keys", HitKind::BtnResetKeys);
+            draw_txt(kContentX, 58, 200, 20, L"Keyboard", f_sub_semi, pal.alt ? br_text : br_sec);
+            DrawButton(g, f_sub, kContentX + kContentW - 92, 54, 92, 26, L"Reset keys", HitKind::BtnResetKeys);
 
-            // Steering tuning row (y=92..144)
-            DrawGroupedContainer(g, kContentX, 92, kContentW, 52);
-            draw_txt(kContentX + 16, 92, 168, 52, L"Steering speed", pal.alt ? f_body_semi : f_body, br_card_txt);
-            DrawInputShell(g, 434, 103, 62, 30);
-            draw_txt(kContentX + 276, 92, 168, 52, L"Steering return", pal.alt ? f_body_semi : f_body, br_card_txt);
-            DrawInputShell(g, 694, 103, 62, 30);
+            // Steering tuning row (y=88..134)
+            DrawGroupedContainer(g, kContentX, 88, kContentW, 46);
+            draw_txt(kContentX + 16, 88, 168, 46, L"Steering speed", pal.alt ? f_body_semi : f_body, br_card_txt);
+            DrawInputShell(g, 434, 96, 62, 30);
+            draw_txt(kContentX + 276, 88, 168, 46, L"Steering return", pal.alt ? f_body_semi : f_body, br_card_txt);
+            DrawInputShell(g, 694, 96, 62, 30);
 
-            // Keybind 2-column grid (y=156..340, 4 rows x 46px)
-            DrawGroupedContainer(g, kContentX, 156, kContentW, 184, {202, 248, 294});
-            for (int i = 0; i < static_cast<int>(std::size(kKeySlots)); ++i) {
-                int col = i / 4;
-                int row = i % 4;
-                int rx = (col == 0) ? (kContentX + 16) : (kContentX + 276);
-                int kx = (col == 0) ? (kContentX + 128) : (kContentX + 388);
-                int ry = 156 + row * 46;
-                draw_txt(rx, ry, 108, 46, kKeySlots[i].label, pal.alt ? f_body_semi : f_body, br_card_txt);
-                bool waiting = (listening_key_slot == i);
-                std::wstring key_txt = waiting ? L"Press key" : Utf8ToWide(cfg.*(kKeySlots[i].field));
-                DrawKeycapButton(g, f_mono_semi, kx, ry + 9, 124, 28, key_txt.c_str(), HitKind::KeyBind, i, waiting);
+            // Keybind table: Action | Primary | Secondary (y=144..404: 28px header + 7 rows x 33px)
+            std::vector<int> key_divs = {172, 205, 238, 271, 304, 337, 370};
+            DrawGroupedContainer(g, kContentX, 144, kContentW, 260, key_divs);
+            Gdiplus::StringFormat sf_center;
+            sf_center.SetAlignment(Gdiplus::StringAlignmentCenter);
+            sf_center.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+            draw_txt(kContentX + 16,  144, 136, 28, L"Action",    f_sub_semi, br_card_sub);
+            draw_txt(kContentX + 164, 144, 166, 28, L"Primary",   f_sub_semi, br_card_sub, &sf_center);
+            draw_txt(kContentX + 344, 144, 166, 28, L"Secondary", f_sub_semi, br_card_sub, &sf_center);
+
+            for (int r = 0; r < static_cast<int>(std::size(kKeyActions)); ++r) {
+                int ry = 172 + r * 33;
+                draw_txt(kContentX + 16, ry, 136, 33, kKeyActions[r].label, pal.alt ? f_body_semi : f_body, br_card_txt);
+
+                const int pri_slot = r * 2;
+                const bool pri_wait = (listening_key_slot == pri_slot);
+                const std::string& pri_val = cfg.*(kKeyActions[r].primary);
+                std::wstring pri_txt = pri_wait ? L"Press key..." : (pri_val.empty() ? L"—" : Utf8ToWide(pri_val));
+                DrawKeycapButton(g, f_mono_semi, kContentX + 164, ry + 4, 166, 25,
+                                 pri_txt.c_str(), HitKind::KeyBind, pri_slot, pri_wait, !pri_wait && pri_val.empty());
+
+                const int sec_slot = r * 2 + 1;
+                const bool sec_wait = (listening_key_slot == sec_slot);
+                const std::string& sec_val = cfg.*(kKeyActions[r].secondary);
+                std::wstring sec_txt = sec_wait ? L"Press key / Del" : (sec_val.empty() ? L"—" : Utf8ToWide(sec_val));
+                DrawKeycapButton(g, f_mono_semi, kContentX + 344, ry + 4, 166, 25,
+                                 sec_txt.c_str(), HitKind::KeyBind, sec_slot, sec_wait, !sec_wait && sec_val.empty());
             }
 
-            // Section: Gamepad
-            draw_txt(kContentX, 360, 140, 20, L"Gamepad", f_sub_semi, pal.alt ? br_text : br_sec);
-            draw_txt(kContentX + 180, 360, kContentW - 180, 20, L"Xbox · PlayStation · Switch Pro", f_sub, pal.alt ? br_sec : br_mut, &sf_right);
+            // Section: Gamepad (y=414..532)
+            draw_txt(kContentX, 414, 140, 18, L"Gamepad", f_sub_semi, pal.alt ? br_text : br_sec);
+            draw_txt(kContentX + 180, 414, kContentW - 180, 18, L"Xbox · PlayStation · Switch Pro", f_sub, pal.alt ? br_sec : br_mut, &sf_right);
 
-            DrawGroupedContainer(g, kContentX, 386, kContentW, 120, {426, 466});
+            DrawGroupedContainer(g, kContentX, 436, kContentW, 96, {468, 500});
             auto draw_pad_cell = [&](int x, int y, const wchar_t* act, const wchar_t* bind) {
-                draw_txt(x, y, 76, 40, act, f_sub_semi, br_card_sub);
-                draw_txt(x + 76, y, 174, 40, bind, f_sub, br_card_txt);
+                draw_txt(x, y, 76, 32, act, f_sub_semi, br_card_sub);
+                draw_txt(x + 76, y, 174, 32, bind, f_sub, br_card_txt);
             };
-            draw_pad_cell(kContentX + 16,  386, L"Throttle",  L"A / Cross, RT / R2");
-            draw_pad_cell(kContentX + 276, 386, L"Camera",    L"LB / L1, Y / Triangle");
-            draw_pad_cell(kContentX + 16,  426, L"Brake",     L"X / Square, LT / L2");
-            draw_pad_cell(kContentX + 276, 426, L"Look back", L"RB / R1, B / Circle");
-            draw_pad_cell(kContentX + 16,  466, L"Steer",     L"Left stick, D-Pad");
-            draw_pad_cell(kContentX + 276, 466, L"Pause",     L"Menu / Options");
-        } else {
+            draw_pad_cell(kContentX + 16,  436, L"Throttle",  L"A / Cross, RT / R2");
+            draw_pad_cell(kContentX + 276, 436, L"Camera",    L"LB / L1, Y / Triangle");
+            draw_pad_cell(kContentX + 16,  468, L"Brake",     L"X / Square, LT / L2");
+            draw_pad_cell(kContentX + 276, 468, L"Look back", L"RB / R1, B / Circle");
+            draw_pad_cell(kContentX + 16,  500, L"Steer",     L"Left stick, D-Pad");
+            draw_pad_cell(kContentX + 276, 500, L"Pause",     L"Menu / Options");
+        } else if (active_tab == 3) {
             // Pane 3: Files & saves
             Gdiplus::StringFormat sf_wrap;
             sf_wrap.SetAlignment(Gdiplus::StringAlignmentNear);
             sf_wrap.SetLineAlignment(Gdiplus::StringAlignmentNear);
-            g.DrawString(L"Provide your own Android files. The APK supplies the game engine, and the data folder holds tracks, cars, and audio. Original files stay untouched.",
+            g.DrawString(L"Each extracted RR3 version stores its own userdata & work_bins inside versions/<name> so you can switch versions without conflicts. Original files stay untouched.",
                          -1, &f_sub,
-                         Gdiplus::RectF(Sf(static_cast<float>(kContentX)), Sf(62.0f),
-                                        Sf(static_cast<float>(kContentW)), Sf(40.0f)),
+                         Gdiplus::RectF(Sf(static_cast<float>(kContentX)), Sf(56.0f),
+                                        Sf(static_cast<float>(kContentW)), Sf(34.0f)),
                          &sf_wrap, pal.alt ? &br_text : &br_sec);
 
-            // Group 1: Android APK + Data folder + verification row (y=114..274)
-            DrawGroupedContainer(g, kContentX, 114, kContentW, 160, {168, 222});
-            draw_txt(kContentX + 16, 114, 96, 54, L"Android APK", pal.alt ? f_body_semi : f_body, br_card_txt);
-            DrawInputShell(g, 352, 127, 244, 30);
-            DrawButton(g, f_sub, 604, 127, 70, 30, L"Browse", HitKind::BtnBrowseApk);
-            DrawButton(g, f_sub_semi, 682, 127, 74, 30, L"Extract", HitKind::BtnExtractApk);
+            // Group 1: Version selector + Android APK + Data folder + status row (y=92..294)
+            DrawGroupedContainer(g, kContentX, 92, kContentW, 202, {140, 190, 240});
+            draw_txt(kContentX + 16, 92, 96, 48, L"Version", pal.alt ? f_body_semi : f_body, br_card_txt);
+            std::wstring ver_lbl = L"Default";
+            if (version_idx >= 0 && version_idx < static_cast<int>(version_profiles.size())) {
+                ver_lbl = Utf8ToWide(version_profiles[version_idx].display_name);
+            } else if (!cfg.active_version.empty()) {
+                ver_lbl = Utf8ToWide(cfg.active_version);
+            }
+            DrawDropdownButton(g, f_body, 352, 101, 244, 30, ver_lbl.c_str(), HitKind::DropVersion);
+            DrawButton(g, f_sub, 604, 101, 70, 30, L"Open", HitKind::BtnOpenVersionDir);
+            DrawButton(g, f_sub, 682, 101, 74, 30, L"Delete", HitKind::BtnDeleteVersion);
 
-            draw_txt(kContentX + 16, 168, 96, 54, L"Data folder", pal.alt ? f_body_semi : f_body, br_card_txt);
-            DrawInputShell(g, 352, 181, 324, 30);
-            DrawButton(g, f_sub, 684, 181, 72, 30, L"Browse", HitKind::BtnBrowseData);
+            draw_txt(kContentX + 16, 140, 96, 50, L"Android APK", pal.alt ? f_body_semi : f_body, br_card_txt);
+            DrawInputShell(g, 352, 150, 244, 30);
+            DrawButton(g, f_sub, 604, 150, 70, 30, L"Browse", HitKind::BtnBrowseApk);
+            DrawButton(g, f_sub_semi, 682, 150, 74, 30, L"Extract", HitKind::BtnExtractApk);
+
+            draw_txt(kContentX + 16, 190, 96, 50, L"Data folder", pal.alt ? f_body_semi : f_body, br_card_txt);
+            DrawInputShell(g, 352, 200, 324, 30);
+            DrawButton(g, f_sub, 684, 200, 72, 30, L"Browse", HitKind::BtnBrowseData);
 
             Gdiplus::SolidBrush dot(ToGdip(pal.alt ? (ready ? kAltCrimson : kAltNavy) : (ready ? kColGreen : kColAmber)));
-            g.FillEllipse(&dot, Sf(static_cast<float>(kContentX + 18)), Sf(244.0f), Sf(7.0f), Sf(7.0f));
+            g.FillEllipse(&dot, Sf(static_cast<float>(kContentX + 18)), Sf(263.0f), Sf(7.0f), Sf(7.0f));
             std::wstring st_main = Utf8ToWide(data_status.summary);
-            draw_txt(kContentX + 34, 226, kContentW - 156, 44, st_main.c_str(), f_sub, ready ? br_card_txt : br_card_sub);
-            DrawButton(g, f_sub, 656, 234, 100, 28, L"Clear data", HitKind::BtnClearData);
+            draw_txt(kContentX + 34, 245, kContentW - 48, 44, st_main.c_str(), f_sub, ready ? br_card_txt : br_card_sub);
 
-            // Section: Save data (y=298..452)
-            draw_txt(kContentX, 296, 160, 20, L"Save data", f_sub_semi, pal.alt ? br_text : br_sec);
+            // Section: Save data (y=306..454)
+            draw_txt(kContentX, 306, 160, 20, L"Save data", f_sub_semi, pal.alt ? br_text : br_sec);
             std::wstring cnt = std::to_wstring(data_status.save_file_count) +
                                (data_status.save_file_count == 1 ? L" file" : L" files");
-            draw_txt(kContentX + 200, 296, kContentW - 200, 20, cnt.c_str(), f_mono, pal.alt ? br_sec : br_mut, &sf_right);
+            draw_txt(kContentX + 200, 306, kContentW - 200, 20, cnt.c_str(), f_mono, pal.alt ? br_sec : br_mut, &sf_right);
 
-            DrawGroupedContainer(g, kContentX, 322, kContentW, 130, {386});
+            DrawGroupedContainer(g, kContentX, 330, kContentW, 124, {392});
             std::wstring save_path = Utf8ToWide((std::filesystem::path(cfg.userdata_dir) / "doc").string());
             Gdiplus::StringFormat sf_path;
             sf_path.SetAlignment(Gdiplus::StringAlignmentNear);
             sf_path.SetLineAlignment(Gdiplus::StringAlignmentCenter);
             sf_path.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
             sf_path.SetTrimming(Gdiplus::StringTrimmingEllipsisPath);
-            draw_txt(kContentX + 16, 330, kContentW - 32, 22, save_path.c_str(), f_mono, br_card_txt, &sf_path);
-            draw_txt(kContentX + 16, 354, kContentW - 32, 20,
+            draw_txt(kContentX + 16, 338, kContentW - 32, 20, save_path.c_str(), f_mono, br_card_txt, &sf_path);
+            draw_txt(kContentX + 16, 360, kContentW - 32, 20,
                      L"Supports character.2.dat or .zip backups. Existing saves are backed up first.", f_sub, br_card_sub);
 
-            DrawButton(g, f_sub_semi, kContentX + 16,  402, 160, 34, L"Import save", HitKind::BtnImportSave);
-            DrawButton(g, f_sub_semi, kContentX + 184, 402, 160, 34, L"Export save", HitKind::BtnExportSave);
-            DrawButton(g, f_sub,      kContentX + 352, 402, 160, 34, L"Open folder", HitKind::BtnOpenSaveDir);
+            DrawButton(g, f_sub_semi, kContentX + 16,  406, 160, 34, L"Import save", HitKind::BtnImportSave);
+            DrawButton(g, f_sub_semi, kContentX + 184, 406, 160, 34, L"Export save", HitKind::BtnExportSave);
+            DrawButton(g, f_sub,      kContentX + 352, 406, 160, 34, L"Open folder", HitKind::BtnOpenSaveDir);
 
-            // Section: Port updates (y=470..532)
-            DrawGroupedContainer(g, kContentX, 470, kContentW, 62);
-            draw_txt(kContentX + 16, 479, 200, 20, L"Updates", pal.alt ? f_body_semi : f_body, br_card_txt);
+            // Section: Port updates (y=468..530)
+            DrawGroupedContainer(g, kContentX, 468, kContentW, 62);
+            draw_txt(kContentX + 16, 477, 200, 20, L"Updates", pal.alt ? f_body_semi : f_body, br_card_txt);
             std::wstring ust = update_status_line.empty()
                                    ? (L"v" + Utf8ToWide(effective_version))
                                    : update_status_line;
             Gdiplus::SolidBrush br_ust(ToGdip(latest_release.update_available ? (pal.alt ? kAltCrimson : kColAmber) : pal.card_sub));
-            draw_txt(kContentX + 16, 501, 224, 18, ust.c_str(), f_sub, br_ust);
+            draw_txt(kContentX + 16, 499, 224, 18, ust.c_str(), f_sub, br_ust);
 
-            draw_txt(kContentX + 248, 470, 88, 62, L"Auto-update", f_sub, pal.alt ? br_card_txt : br_sec, &sf_right);
-            DrawToggleSwitch(g, kContentX + 346, 489, sp_auto_update.val, HitKind::ToggleAutoUpdate);
+            draw_txt(kContentX + 248, 468, 88, 62, L"Auto-update", f_sub, pal.alt ? br_card_txt : br_sec, &sf_right);
+            DrawToggleSwitch(g, kContentX + 346, 487, sp_auto_update.val, HitKind::ToggleAutoUpdate);
 
             const wchar_t* chk_lbl = update_checking ? L"Checking..."
                                                      : (latest_release.update_available ? L"Update" : L"Check now");
-            DrawButton(g, f_sub_semi, kContentX + 412, 485, 100, 32, chk_lbl,
+            DrawButton(g, f_sub_semi, kContentX + 412, 483, 100, 32, chk_lbl,
                        HitKind::BtnCheckUpdate, 0, false, latest_release.update_available);
+        } else {
+            // Pane 4: About (y=68..528)
+            // Card 1: Project info + GitHub & Buy Me a Coffee links (y=68..194)
+            DrawGroupedContainer(g, kContentX, 68, kContentW, 126, {136});
+            if (h_icon_large) {
+                DrawIconEx(mem_dc, S(kContentX + 16), S(82), h_icon_large, S(40), S(40), 0, nullptr, DI_NORMAL);
+            }
+            std::wstring app_hdr = L"Real Racing 3 PC Port  v" + Utf8ToWide(effective_version);
+            draw_txt(kContentX + 68, 80, kContentW - 84, 22, app_hdr.c_str(), f_brand, br_card_txt);
+            draw_txt(kContentX + 68, 104, kContentW - 84, 18,
+                     L"Created by paithon_xd · Unofficial native Windows PC port", f_sub, br_card_sub);
+
+            DrawButton(g, f_sub_semi, kContentX + 16,  148, 244, 34, L"GitHub Repository", HitKind::BtnAboutGithub);
+            DrawButton(g, f_sub_semi, kContentX + 268, 148, 244, 34, L"Buy Me a Coffee", HitKind::BtnAboutDonate, 0, false, true);
+
+            // Section: Open-source credits (y=208..496)
+            draw_txt(kContentX, 208, 240, 20, L"Open-source credits", f_sub_semi, pal.alt ? br_text : br_sec);
+
+            struct CreditRow {
+                const wchar_t* name;
+                const wchar_t* role;
+                const wchar_t* license;
+            };
+            static constexpr CreditRow kCredits[] = {
+                {L"Dynarmic",          L"ARM64 dynamic recompiler (CPU emulation)",     L"BSD-0 / MIT"},
+                {L"ANGLE",             L"OpenGL ES 2.0/3.0 to Direct3D 11 backend",     L"BSD-3"},
+                {L"SDL2",              L"Windowing, audio, keyboard & gamepad input",   L"zlib"},
+                {L"zlib",              L"APK, save backup & asset decompression",       L"zlib"},
+                {L"Boost",             L"Header-only C++ libraries (Dynarmic)",         L"BSL-1.0"},
+                {L"rg_etc1 & stb",     L"ETC1 texture & PNG image decoding",            L"Public Domain"},
+            };
+            const int cred_top = 234;
+            const int cred_row_h = 44;
+            std::vector<int> cred_divs;
+            for (int i = 1; i < static_cast<int>(std::size(kCredits)); ++i) {
+                cred_divs.push_back(cred_top + i * cred_row_h);
+            }
+            DrawGroupedContainer(g, kContentX, cred_top, kContentW, cred_row_h * static_cast<int>(std::size(kCredits)), cred_divs);
+            for (int i = 0; i < static_cast<int>(std::size(kCredits)); ++i) {
+                int ry = cred_top + i * cred_row_h;
+                draw_txt(kContentX + 16,  ry + 4,  136, 20, kCredits[i].name,    f_body_semi, br_card_txt);
+                draw_txt(kContentX + 16,  ry + 23, 396, 16, kCredits[i].role,    f_sub,       br_card_sub);
+                draw_txt(kContentX + 412, ry,      100, cred_row_h, kCredits[i].license, f_mono, br_card_sub, &sf_right);
+            }
+
+            draw_txt(kContentX, 506, kContentW, 20,
+                     L"Real Racing 3 is a trademark of Electronic Arts Inc. This port ships no EA assets.",
+                     f_sub, pal.alt ? br_sec : br_mut);
         }
 
         // Discreet hidden transparent pear icon in the bottom-right corner margin
@@ -2363,6 +2481,29 @@ public:
                 }
                 break;
             }
+            case HitKind::DropVersion: {
+                ReadEditsToConfig();
+                RefreshVersionProfiles();
+                std::vector<std::wstring> items;
+                for (const auto& vp : version_profiles) {
+                    items.push_back(Utf8ToWide(vp.display_name));
+                }
+                int pick = ShowCustomDropdown(hwnd, hinst, dpi, FindZoneRect(kind), items, version_idx, pal);
+                if (pick >= 0 && pick < static_cast<int>(version_profiles.size()) && pick != version_idx) {
+                    const auto base = GetPortBaseDir();
+                    if (!cfg.active_version.empty()) {
+                        SaveVersionProfileMeta(base, cfg.active_version, cfg);
+                    }
+                    LoadVersionProfileMeta(base, version_profiles[pick].id, cfg);
+                    version_idx = pick;
+                    sp_online_mode.target = cfg.online_mode ? 1.0f : 0.0f;
+                    PopulateEditsFromConfig();
+                    SaveConfig(config_path, cfg);
+                    SetToast(L"Switched to " + Utf8ToWide(version_profiles[pick].display_name), kColGreen);
+                    StartAnimTimer();
+                }
+                break;
+            }
             case HitKind::ToggleVsync:
                 cfg.vsync = !cfg.vsync;
                 sp_vsync.target = cfg.vsync ? 1.0f : 0.0f;
@@ -2410,25 +2551,37 @@ public:
                 sp_mascot_bounce.target = 1.0f;
                 StartAnimTimer();
                 break;
-            case HitKind::KeyBind:
+            case HitKind::KeyBind: {
                 listening_key_slot = (listening_key_slot == idx) ? -1 : idx;
-                SetToast(listening_key_slot >= 0 ? L"Press a key to bind" : L"", kColAmber);
+                if (listening_key_slot >= 0) {
+                    const bool is_sec = (listening_key_slot % 2) == 1;
+                    SetToast(is_sec ? L"Press key to bind · Del to clear" : L"Press a key to bind", kColAmber);
+                } else {
+                    SetToast(L"");
+                }
                 SetFocus(hwnd);
                 break;
+            }
             case HitKind::BtnResetKeys: {
                 PcConfig def;
                 cfg.steer_ramp_rate = def.steer_ramp_rate;
                 cfg.steer_return_rate = def.steer_return_rate;
                 cfg.key_throttle = def.key_throttle;
+                cfg.key_throttle_2 = def.key_throttle_2;
                 cfg.key_brake = def.key_brake;
+                cfg.key_brake_2 = def.key_brake_2;
                 cfg.key_left = def.key_left;
+                cfg.key_left_2 = def.key_left_2;
                 cfg.key_right = def.key_right;
-                cfg.key_handbrake = def.key_handbrake;
+                cfg.key_right_2 = def.key_right_2;
                 cfg.key_camera = def.key_camera;
+                cfg.key_camera_2 = def.key_camera_2;
                 cfg.key_rear_view = def.key_rear_view;
+                cfg.key_rear_view_2 = def.key_rear_view_2;
                 cfg.key_confirm = def.key_confirm;
                 cfg.key_back = def.key_back;
                 cfg.key_pause = def.key_pause;
+                cfg.key_pause_2 = def.key_pause_2;
                 PopulateEditsFromConfig();
                 dirty = true;
                 SetToast(L"Keys reset", kColGreen);
@@ -2452,32 +2605,21 @@ public:
                 }
                 SetToast(L"Extracting libraries...");
                 UpdateWindow(hwnd);
+                std::string profile_id;
                 std::string st;
-                bool ok = ExtractArm64LibsFromApk(cfg.apk_path, cfg.work_bins_dir, st);
+                bool ok = ExtractApkToVersionProfile(cfg.apk_path, GetPortBaseDir(), cfg, profile_id, st);
+                RefreshVersionProfiles();
+                sp_online_mode.target = cfg.online_mode ? 1.0f : 0.0f;
+                PopulateEditsFromConfig();
                 if (ok) {
-                    std::string dep_st;
-                    EnsureDepotOverlayConsistent(cfg.readonly_files_dir, cfg.userdata_dir, dep_st);
-                    std::string res_st;
-                    if (EnsureApkResExtracted(cfg.apk_path, cfg.readonly_files_dir, cfg.userdata_dir, res_st)) {
-                        st += "\n" + res_st;
-                    }
-                }
-                data_status = CheckGameDataStatus(cfg);
-                if (ok) {
-                    if ((data_status.is_project_resurrection || data_status.is_patched_14_0_1) && !cfg.online_mode) {
-                        cfg.online_mode = true;
-                        sp_online_mode.target = 1.0f;
-                        st += "\nOnline mode enabled automatically.";
-                    }
-                    st += "\n\nTip: If you are switching RR3 versions or want a fresh start, "
-                          "use \"Clear data\" in Files & saves to delete userdata and work_bins.";
                     SaveConfig(config_path, cfg);
-                    SetToast(L"Libraries verified", kColGreen);
+                    SetToast(L"Ready: " + Utf8ToWide(profile_id), kColGreen);
                     MessageBoxW(hwnd, Utf8ToWide(st).c_str(), L"Extraction complete", MB_OK | MB_ICONINFORMATION);
                 } else {
                     SetToast(L"Extraction failed", kColRed);
                     MessageBoxW(hwnd, Utf8ToWide(st).c_str(), L"Extraction failed", MB_OK | MB_ICONERROR);
                 }
+                StartAnimTimer();
                 InvalidateRect(hwnd, nullptr, FALSE);
                 break;
             }
@@ -2489,6 +2631,9 @@ public:
                     if (NormalizeGameDataDir(dir, norm, st)) {
                         cfg.readonly_files_dir = norm.string();
                         SetWindowTextW(ed_data, norm.c_str());
+                        if (!cfg.active_version.empty()) {
+                            SaveVersionProfileMeta(GetPortBaseDir(), cfg.active_version, cfg);
+                        }
                         data_status = CheckGameDataStatus(cfg);
                         SaveConfig(config_path, cfg);
                         SetToast(L"Data folder verified", kColGreen);
@@ -2499,35 +2644,66 @@ public:
                 }
                 break;
             }
-            case HitKind::BtnClearData: {
+            case HitKind::BtnOpenVersionDir: {
                 ReadEditsToConfig();
-                std::filesystem::path wb_disp = cfg.work_bins_dir;
-                {
-                    std::filesystem::path cur = wb_disp.lexically_normal();
-                    for (int i = 0; i < 3 && cur.has_parent_path(); ++i) {
-                        if (_wcsicmp(cur.filename().c_str(), L"work_bins") == 0) {
-                            wb_disp = cur;
-                            break;
-                        }
-                        cur = cur.parent_path();
-                    }
-                }
+                std::filesystem::path dir = cfg.active_version.empty()
+                                                ? GetPortBaseDir()
+                                                : (GetPortBaseDir() / "versions" / cfg.active_version);
+                std::error_code ec;
+                std::filesystem::create_directories(dir, ec);
+                ShellExecuteW(hwnd, L"open", dir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                break;
+            }
+            case HitKind::BtnDeleteVersion: {
+                ReadEditsToConfig();
+                const std::string target_id = cfg.active_version;
+                const std::wstring target_disp = target_id.empty() ? L"Default (legacy)" : Utf8ToWide(target_id);
+                const std::filesystem::path target_root = target_id.empty()
+                                                              ? GetPortBaseDir()
+                                                              : (GetPortBaseDir() / "versions" / target_id);
                 std::wstring msg =
-                    L"Delete these runtime folders?\n\n"
-                    L"• userdata (saves, cache, unpacked APK resources):\n  " + Utf8ToWide(cfg.userdata_dir) + L"\n\n"
-                    L"• work_bins (extracted ARM64 libraries):\n  " + wb_disp.wstring() + L"\n\n"
-                    L"Export your save first if you want to keep your progress.";
-                int ans = MessageBoxW(hwnd, msg.c_str(), L"Delete userdata & work_bins",
+                    L"Delete version \"" + target_disp + L"\"?\n\n" +
+                    (target_id.empty()
+                         ? (L"• userdata:\n  " + Utf8ToWide(cfg.userdata_dir) + L"\n• work_bins:\n  " +
+                            (GetPortBaseDir() / "work_bins").wstring())
+                         : (L"• Version folder (userdata & work_bins):\n  " + target_root.wstring())) +
+                    L"\n\nOther versions are untouched. Export your save first if you want to keep progress.";
+                int ans = MessageBoxW(hwnd, msg.c_str(), L"Delete version folder",
                                       MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2);
                 if (ans == IDYES) {
                     std::string st;
-                    bool ok = ClearPortRuntimeFolders(cfg.userdata_dir, cfg.work_bins_dir, cfg.readonly_files_dir, st);
-                    data_status = CheckGameDataStatus(cfg);
-                    SetToast(ok ? L"Deleted userdata & work_bins" : L"Delete failed", ok ? kColGreen : kColRed);
-                    MessageBoxW(hwnd, Utf8ToWide(st).c_str(), ok ? L"Folders deleted" : L"Delete failed",
+                    bool ok = DeleteVersionProfile(GetPortBaseDir(), target_id, cfg.readonly_files_dir, st);
+                    if (ok) {
+                        auto remaining = ListVersionProfiles(GetPortBaseDir());
+                        if (!remaining.empty()) {
+                            LoadVersionProfileMeta(GetPortBaseDir(), remaining.front().id, cfg);
+                        } else {
+                            cfg.active_version.clear();
+                            cfg.userdata_dir.clear();
+                            cfg.work_bins_dir.clear();
+                            ApplyPortableDefaultPaths(cfg);
+                        }
+                        SaveConfig(config_path, cfg);
+                    }
+                    RefreshVersionProfiles();
+                    sp_online_mode.target = cfg.online_mode ? 1.0f : 0.0f;
+                    PopulateEditsFromConfig();
+                    SetToast(ok ? L"Version deleted" : L"Delete failed", ok ? kColGreen : kColRed);
+                    MessageBoxW(hwnd, Utf8ToWide(st).c_str(), ok ? L"Version deleted" : L"Delete failed",
                                 MB_OK | (ok ? MB_ICONINFORMATION : MB_ICONERROR));
+                    StartAnimTimer();
                     InvalidateRect(hwnd, nullptr, FALSE);
                 }
+                break;
+            }
+            case HitKind::BtnAboutGithub: {
+                std::wstring url = L"https://github.com/" + Utf8ToWide(kGithubRepoSlug);
+                ShellExecuteW(hwnd, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                break;
+            }
+            case HitKind::BtnAboutDonate: {
+                std::wstring url = Utf8ToWide(kDonationUrl);
+                ShellExecuteW(hwnd, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
                 break;
             }
             case HitKind::BtnImportSave: {
@@ -2585,10 +2761,12 @@ public:
                 OpenUpdateDialog(false);
                 break;
             case HitKind::BtnReset: {
+                std::string k_ver = cfg.active_version;
                 std::string k_apk = cfg.apk_path, k_ro = cfg.readonly_files_dir;
                 std::string k_ud = cfg.userdata_dir, k_wb = cfg.work_bins_dir;
                 std::string k_theme = cfg.ui_theme, k_dapp = cfg.discord_app_id;
                 cfg = PcConfig{};
+                cfg.active_version = k_ver;
                 cfg.apk_path = k_apk;
                 cfg.readonly_files_dir = k_ro;
                 cfg.userdata_dir = k_ud;
@@ -2596,6 +2774,7 @@ public:
                 cfg.ui_theme = k_theme;
                 cfg.discord_app_id = k_dapp;
                 ApplyPortableDefaultPaths(cfg);
+                RefreshVersionProfiles();
                 SyncIndicesFromConfig();
                 PopulateEditsFromConfig();
                 sp_winmode.target = static_cast<float>(static_cast<int>(cfg.window_mode));
@@ -2614,6 +2793,9 @@ public:
             }
             case HitKind::BtnSave: {
                 ReadEditsToConfig();
+                if (!cfg.active_version.empty()) {
+                    SaveVersionProfileMeta(GetPortBaseDir(), cfg.active_version, cfg);
+                }
                 bool ok = SaveConfig(config_path, cfg);
                 data_status = CheckGameDataStatus(cfg);
                 dirty = !ok;
@@ -2622,6 +2804,9 @@ public:
             }
             case HitKind::BtnPlay: {
                 ReadEditsToConfig();
+                if (!cfg.active_version.empty()) {
+                    SaveVersionProfileMeta(GetPortBaseDir(), cfg.active_version, cfg);
+                }
                 SaveConfig(config_path, cfg);
                 data_status = CheckGameDataStatus(cfg);
                 if (!data_status.CanLaunch()) {
@@ -2781,13 +2966,28 @@ public:
             }
             case WM_KEYDOWN:
             case WM_SYSKEYDOWN: {
-                if (listening_key_slot >= 0 && listening_key_slot < static_cast<int>(std::size(kKeySlots))) {
+                const int total_slots = static_cast<int>(std::size(kKeyActions)) * 2;
+                if (listening_key_slot >= 0 && listening_key_slot < total_slots) {
+                    const int row = listening_key_slot / 2;
+                    const bool is_sec = (listening_key_slot % 2) == 1;
+                    if (is_sec && (wp == VK_DELETE || wp == VK_BACK)) {
+                        cfg.*(kKeyActions[row].secondary) = "";
+                        dirty = true;
+                        SetToast(std::wstring(kKeyActions[row].label) + L" secondary cleared", kColGreen);
+                        listening_key_slot = -1;
+                        InvalidateRect(hwnd, nullptr, FALSE);
+                        return 0;
+                    }
                     std::string kn = VkToSdlKeyName(wp, lp);
                     if (!kn.empty()) {
-                        cfg.*(kKeySlots[listening_key_slot].field) = kn;
-                        if (listening_key_slot == 7) cfg.key_back = kn;
+                        if (is_sec) {
+                            cfg.*(kKeyActions[row].secondary) = kn;
+                        } else {
+                            cfg.*(kKeyActions[row].primary) = kn;
+                            if (row == 6) cfg.key_back = kn; // Pause primary also syncs Back
+                        }
                         dirty = true;
-                        SetToast(std::wstring(kKeySlots[listening_key_slot].label) + L" bound to " + Utf8ToWide(kn), kColGreen);
+                        SetToast(std::wstring(kKeyActions[row].label) + (is_sec ? L" (2nd) -> " : L" -> ") + Utf8ToWide(kn), kColGreen);
                         listening_key_slot = -1;
                         InvalidateRect(hwnd, nullptr, FALSE);
                         return 0;
@@ -2825,7 +3025,7 @@ bool RunLauncherUi(const LauncherOptions& opts, PcConfig& out_cfg) {
     ConfiguratorApp app;
     app.hinst = hinst;
     app.config_path = opts.config_path.empty() ? ResolveDefaultConfigPath() : opts.config_path;
-    app.active_tab = std::clamp(opts.initial_tab, 0, 3);
+    app.active_tab = std::clamp(opts.initial_tab, 0, 4);
     app.screenshot_out = opts.screenshot_out;
     app.update_popup_screenshot = opts.update_popup_screenshot;
     app.disable_update_check = opts.disable_update_check;

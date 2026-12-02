@@ -49,15 +49,21 @@ copy /y "d:\Real Racing 3\port\README_DIST.txt" "%STAGE_DIR%\README.txt" >nul
     echo steer_ramp_rate=4.5
     echo steer_return_rate=7.0
     echo key_throttle=W
+    echo key_throttle_2=Up
     echo key_brake=S
+    echo key_brake_2=Space
     echo key_left=A
+    echo key_left_2=Left
     echo key_right=D
-    echo key_handbrake=Space
+    echo key_right_2=Right
     echo key_camera=C
+    echo key_camera_2=None
     echo key_rear_view=V
+    echo key_rear_view_2=None
     echo key_confirm=Return
     echo key_back=Escape
     echo key_pause=Escape
+    echo key_pause_2=P
     echo.
     echo [updates]
     echo auto_check_updates=true

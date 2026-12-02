@@ -1,4 +1,5 @@
 #include "java_firemint.h"
+#include "dist_tools.h"
 #include "java_offline_stubs.h"
 
 #include <windows.h>
@@ -308,7 +309,7 @@ struct FontState {
                     break;
                 }
             }
-            // If still missing anywhere on the system, skip instead of drawing an ugly [X] box.
+            // Skip codepoints not found in any font so we do not draw a missing-glyph box.
             (void)resolved;
         }
         return total;
@@ -318,7 +319,7 @@ struct FontState {
         return ResolveGlyphs(cps, out);
     }
 
-    // Fast tight ink bounding box (screen Y-down, baseline at y=0) via GetDesignGlyphMetrics — zero rasterization!
+    // Tight ink bounds (screen Y-down, baseline at y=0) via GetDesignGlyphMetrics without rasterizing.
     bool MeasureTightBounds(const std::vector<uint32_t>& cps, std::vector<ResolvedGlyph>& out,
                             float& out_advance, RECT& out_bounds) const {
         out_advance = ResolveGlyphs(cps, out);
@@ -400,7 +401,7 @@ struct FontState {
             analysis = nullptr;
 
             // DirectWrite skips ClearType textures for oversized glyphs (e.g. large r3_decals.ttf icons).
-            // Supersample 2x with ALIASED_1x1 and box-filter down so edges stay smooth instead of jagged 1-bit.
+            // Supersample 2x with ALIASED_1x1 and box-filter down to smooth the edges.
             if (run.fontEmSize <= 256.0f) {
                 std::vector<float> ss_advs(advs.size());
                 for (size_t i = 0; i < advs.size(); ++i) ss_advs[i] = adv_ptr[i] * 2.0f;
@@ -599,7 +600,7 @@ void FiremintRuntime::RegisterClasses() {
     asset_manager_handle_ = jvm_.NewObjectInstance("android/content/res/AssetManager");
     jvm_.PinHandle(asset_manager_handle_);
 
-    // ---- MainActivity ----
+    // MainActivity
     {
         JniClassDef d;
         d.name = "com/firemint/realracing/MainActivity";
@@ -749,7 +750,7 @@ void FiremintRuntime::RegisterClasses() {
         jvm_.SetStaticField("com/firemint/realracing/MainActivity", "instance", JniVal::Obj(main_activity_handle_));
     }
 
-    // ---- AppProxy ----
+    // AppProxy
     {
         JniClassDef d;
         d.name = "com/firemint/realracing/AppProxy";
@@ -758,7 +759,7 @@ void FiremintRuntime::RegisterClasses() {
         jvm_.RegisterJniClass(std::move(d));
     }
 
-    // ---- TextureInfo ----
+    // TextureInfo
     {
         JniClassDef d;
         d.name = "com/firemint/realracing/TextureInfo";
@@ -770,7 +771,7 @@ void FiremintRuntime::RegisterClasses() {
         jvm_.RegisterJniClass(std::move(d));
     }
 
-    // ---- Platform ----
+    // Platform
     {
         JniClassDef d;
         d.name = "com/firemint/realracing/Platform";
@@ -792,9 +793,10 @@ void FiremintRuntime::RegisterClasses() {
         d.static_methods["getScreenSizeName"] = [](FakeJvm& j, uint64_t, const auto&) { return JniVal::Obj(j.NewStringUtf("large")); };
         d.static_methods["getScreenRotation"] = [](FakeJvm&, uint64_t, const auto&) { return JniVal::Int(0); };
         d.static_methods["getSupportedAbis"] = [](FakeJvm& j, uint64_t, const auto&) { return JniVal::Obj(j.NewStringUtf("arm64-v8a")); };
+        const std::string app_version = DetectInstalledGameVersion(cfg_);
         d.static_methods["getPackageName"] = [](FakeJvm& j, uint64_t, const auto&) { return JniVal::Obj(j.NewStringUtf("com.ea.games.r3_row")); };
         d.static_methods["getAppName"] = [](FakeJvm& j, uint64_t, const auto&) { return JniVal::Obj(j.NewStringUtf("Real Racing 3 PC Port")); };
-        d.static_methods["getAppVersion"] = [](FakeJvm& j, uint64_t, const auto&) { return JniVal::Obj(j.NewStringUtf("14.0.1")); };
+        d.static_methods["getAppVersion"] = [app_version](FakeJvm& j, uint64_t, const auto&) { return JniVal::Obj(j.NewStringUtf(app_version)); };
         d.static_methods["getAppInstallTime"] = [](FakeJvm&, uint64_t, const auto&) { return JniVal::Long(1700000000000LL); };
         d.static_methods["getAppPath"] = [](FakeJvm& j, uint64_t, const auto&) { return JniVal::Obj(j.NewStringUtf("/storage/rr3/base.apk")); };
         d.static_methods["getOsVersion"] = [](FakeJvm& j, uint64_t, const auto&) { return JniVal::Obj(j.NewStringUtf("12")); };
@@ -966,7 +968,7 @@ void FiremintRuntime::RegisterClasses() {
         jvm_.RegisterJniClass(std::move(d));
     }
 
-    // ---- Font (DirectWrite backed) ----
+    // Font (DirectWrite backed)
     {
         JniClassDef d;
         d.name = "com/firemint/realracing/Font";
@@ -1070,7 +1072,7 @@ void FiremintRuntime::RegisterClasses() {
         jvm_.RegisterJniClass(std::move(d));
     }
 
-    // ---- GlyphVector (DirectWrite layout + GL texture upload) ----
+    // GlyphVector (DirectWrite layout and GL texture upload)
     {
         JniClassDef d;
         d.name = "com/firemint/realracing/GlyphVector";
@@ -1087,8 +1089,8 @@ void FiremintRuntime::RegisterClasses() {
         d.default_fields["texWidth"] = JniVal::Int(0);
         d.default_fields["texHeight"] = JniVal::Int(0);
 
-        // Exact GlyphVector.java:54-78 contract: single-line tight ink bounds (critical for r3_symbols.ttf
-        // where hhea.ascent=5628 vs glyph height ~2000!).
+        // Matches GlyphVector.java:54-78: single-line tight ink bounds (matters for r3_symbols.ttf
+        // where hhea.ascent=5628 and glyph height is ~2000).
         d.methods["init"] = [](FakeJvm& j, uint64_t self, const auto& a) {
             if (a.size() < 2) return JniVal::Void();
             auto obj = j.GetJniObject(self);
@@ -1369,7 +1371,7 @@ void FiremintRuntime::RegisterClasses() {
             return JniVal::Bool(true);
         };
 
-        // Exact GlyphVector.java:367-387 contract: respects scale parameter f = a[3].AsFloat()!
+        // Matches GlyphVector.java:367-387: applies the scale parameter f = a[3].AsFloat().
         d.methods["renderToTexture"] = [](FakeJvm& j, uint64_t self, const auto& a) {
             auto obj = j.GetJniObject(self);
             if (!obj || !obj->native_state.has_value() || a.size() < 4) return JniVal::Bool(false);
@@ -1415,7 +1417,7 @@ void FiremintRuntime::RegisterClasses() {
         jvm_.RegisterJniClass(std::move(d));
     }
 
-    // ---- CarLiveryBaker (rg_etc1 compression returning DirectByteBuffer) ----
+    // CarLiveryBaker (rg_etc1 compression returning DirectByteBuffer)
     {
         JniClassDef d;
         d.name = "com/firemint/realracing/CarLiveryBaker";
@@ -1461,7 +1463,7 @@ void FiremintRuntime::RegisterClasses() {
         jvm_.RegisterJniClass(std::move(d));
     }
 
-    // ---- ControllerManager / AudioStreamManager / Input / MoviePlayer / TextField ----
+    // ControllerManager, AudioStreamManager, Input, MoviePlayer, TextField
     {
         JniClassDef d;
         d.name = "com/firemint/realracing/ControllerManager";

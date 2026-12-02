@@ -87,6 +87,64 @@ bool IsCompatibleRr3_14_0_1So(const std::filesystem::path& so_path);
 // Version-independent detection of Project Resurrection builds via embedded strings in libRealRacing3.so.
 bool IsProjectResurrectionSo(const std::filesystem::path& so_path);
 
+struct ApkManifestInfo {
+    std::string version_name;
+    std::string package_name;
+};
+
+// Reads AndroidManifest.xml (binary AXML) inside an APK to extract android:versionName and package.
+ApkManifestInfo DetectApkManifestInfo(const std::filesystem::path& apk_path);
+
+// Detects the installed RR3 game version (e.g. "7.6.0", "14.0.1") from the APK manifest,
+// active version folder name, or filename fallback.
+std::string DetectInstalledGameVersion(const PcConfig& cfg);
+
+// Sanitizes a string into a single folder name for versions/<id>/.
+std::string SanitizeVersionProfileId(const std::string& raw);
+
+// Builds a folder name from the APK and extracted binary (e.g. "Project-Resurrection", "RR3-v14.0.1", "RR3-v7.6.0").
+std::string SuggestVersionProfileId(const std::filesystem::path& apk_path,
+                                    const std::filesystem::path& extracted_so_path);
+
+struct VersionProfileInfo {
+    std::string id;           // Folder name under versions/, or "" for legacy root
+    std::string display_name; // Dropdown label
+    std::filesystem::path root_dir;
+    std::filesystem::path userdata_dir;
+    std::filesystem::path work_bins_dir;
+    std::string apk_path;
+    std::string readonly_files_dir;
+    bool online_mode = false;
+    bool is_legacy = false;
+    bool has_libs = false;
+};
+
+// Lists version folders under <base_dir>/versions/* and the legacy root if present.
+std::vector<VersionProfileInfo> ListVersionProfiles(const std::filesystem::path& base_dir);
+
+// Writes apk_path, readonly_files_dir, and online_mode into versions/<id>/profile.ini.
+bool SaveVersionProfileMeta(const std::filesystem::path& base_dir,
+                            const std::string& profile_id,
+                            const PcConfig& cfg);
+
+// Switches cfg to profile_id ("" = legacy root) and loads saved profile metadata when present.
+bool LoadVersionProfileMeta(const std::filesystem::path& base_dir,
+                            const std::string& profile_id,
+                            PcConfig& cfg);
+
+// Deletes one version folder, or legacy userdata and work_bins when profile_id is empty.
+bool DeleteVersionProfile(const std::filesystem::path& base_dir,
+                          const std::string& profile_id,
+                          const std::filesystem::path& readonly_files_dir,
+                          std::string& out_status);
+
+// Extracts an APK into versions/<profile_id>/{userdata, work_bins} and switches cfg to it.
+bool ExtractApkToVersionProfile(const std::filesystem::path& apk_path,
+                                const std::filesystem::path& base_dir,
+                                PcConfig& cfg,
+                                std::string& out_profile_id,
+                                std::string& out_status);
+
 // Computes lowercase hex SHA-256 of a file using Windows BCrypt. Returns empty string on error.
 std::string ComputeFileSha256Hex(const std::filesystem::path& path);
 
