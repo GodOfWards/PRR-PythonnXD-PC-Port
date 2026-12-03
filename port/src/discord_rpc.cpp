@@ -67,13 +67,69 @@ bool ReadIpcFrame(HANDLE h, uint32_t& out_op, std::string& out_body,
     return true;
 }
 
+// PRR: (security review v1.3, V3) read the user SID of a process token.
+// Returns false if the token can't be opened or read.
+bool GetTokenUserSid(HANDLE token, std::vector<uint8_t>& out) {
+    DWORD need = 0;
+    GetTokenInformation(token, TokenUser, nullptr, 0, &need);
+    if (need == 0) return false;
+    out.assign(need, 0);
+    if (!GetTokenInformation(token, TokenUser, out.data(), need, &need)) return false;
+    return IsValidSid(reinterpret_cast<TOKEN_USER*>(out.data())->User.Sid) != FALSE;
+}
+
+bool GetProcessUserSid(HANDLE process, std::vector<uint8_t>& out) {
+    HANDLE token = nullptr;
+    if (!OpenProcessToken(process, TOKEN_QUERY, &token)) return false;
+    const bool ok = GetTokenUserSid(token, out);
+    CloseHandle(token);
+    return ok;
+}
+
+// PRR: (V3) true only if the process serving the pipe runs as our own user.
+// Anything we can't verify (no PID, process or token not readable, e.g. an
+// elevated Discord with a non-elevated game) counts as a failure.
+bool PipeServerIsSameUser(HANDLE pipe) {
+    ULONG server_pid = 0;
+    if (!GetNamedPipeServerProcessId(pipe, &server_pid) || server_pid == 0) return false;
+
+    std::vector<uint8_t> self_buf;
+    if (!GetProcessUserSid(GetCurrentProcess(), self_buf)) return false;
+
+    HANDLE server = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, server_pid);
+    if (server == nullptr) return false;
+    std::vector<uint8_t> server_buf;
+    const bool got = GetProcessUserSid(server, server_buf);
+    CloseHandle(server);
+    if (!got) return false;
+
+    PSID self_sid = reinterpret_cast<TOKEN_USER*>(self_buf.data())->User.Sid;
+    PSID server_sid = reinterpret_cast<TOKEN_USER*>(server_buf.data())->User.Sid;
+    return EqualSid(self_sid, server_sid) != FALSE;
+}
+
 HANDLE ConnectDiscordPipe() {
+    // PRR: (V3) log a rejected pipe once per run, not on every 8 s retry.
+    static std::atomic<bool> rejected_logged{false};
     for (int idx = 0; idx < 10; ++idx) {
         wchar_t path[64]{};
         swprintf_s(path, L"\\\\.\\pipe\\discord-ipc-%d", idx);
-        HANDLE h = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+        // PRR: (V3) SQOS flags: the pipe server may identify us but never
+        // impersonate us (was 0, which allowed impersonation).
+        HANDLE h = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
+                               SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr);
         if (h != INVALID_HANDLE_VALUE) {
-            return h;
+            // PRR: (V3) only talk to a pipe served by our own user account.
+            if (PipeServerIsSameUser(h)) {
+                return h;
+            }
+            CloseHandle(h);
+            if (!rejected_logged.exchange(true)) {
+                std::fprintf(stderr,
+                             "[DISCORD] Skipping discord-ipc-%d: its server is not this user's process "
+                             "(or can't be checked).\n",
+                             idx);
+            }
         }
     }
     return INVALID_HANDLE_VALUE;

@@ -2,6 +2,7 @@
 
 #include <windows.h>
 #include <bcrypt.h>
+#include "prr_stack_canary.h" // PRR: X5 stack canary (after bcrypt.h)
 #include <intrin.h>
 
 #include <dynarmic/interface/A32/a32.h>
@@ -1228,10 +1229,8 @@ CpuRuntime::ThreadState& CpuRuntime::GetOrCreateThreadState() {
         st->tls_addr = reinterpret_cast<uint64_t>(st->tls_block);
         st->tls_addr32 = static_cast<uint32_t>(st->tls_addr);
 
-        uint64_t canary = 0;
-        BCryptGenRandom(nullptr, reinterpret_cast<PUCHAR>(&canary), sizeof(canary), BCRYPT_USE_SYSTEM_PREFERRED_RNG);
-        canary = (canary & ~0xFFULL) | 0x52523300ULL;
-        if (canary == 0) canary = 0x52523343414E4100ULL;
+        // PRR (X5): full-entropy canary, low byte 0 (was | 0x52523300: 14 random bits on ARM32).
+        const uint64_t canary = prr_canary::MakeStackCanary(); // PRR
 
         if (arch_ == GuestArch::Arm32) {
             // Bionic ARM32 TLS slots (32-bit pointers):

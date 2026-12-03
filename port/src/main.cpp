@@ -384,9 +384,16 @@ int main(int argc, char** argv) {
 
     {
         GameDataStatus launch_st = CheckGameDataStatus(cfg);
-        if (launch_st.is_project_resurrection && !launch_st.has_depot && !cli_has_online && !cfg.online_mode) {
-            cfg.online_mode = true;
-            std::fprintf(stdout, "[RR3] Project Resurrection detected with no local .depot — enabling Online mode.\n");
+        // PRR: online mode is never switched on without the player choosing it
+        // (issue #1223, S1; pc_port/docs/pc-online-safety.md). Upstream turned it
+        // on here by itself. A Project Resurrection lib with no local .depot needs
+        // it to download game data, so without it the game doesn't start: the
+        // launcher's Play button asks, or pass --online.
+        if (launch_st.is_project_resurrection && !launch_st.has_depot &&
+            !(cli_has_online ? cli_online : cfg.online_mode)) {
+            std::fprintf(stderr, "[RR3] Project Resurrection lib with no local .depot: it downloads game data "
+                                 "online, so it needs Online mode. Turn it on in the launcher or pass --online.\n");
+            return 1;
         }
     }
 
@@ -571,6 +578,9 @@ int main(int argc, char** argv) {
 
     // Core subsystems
     // Prevent stale userdata/.depot caches from shadowing a newly selected RR3 version/data folder
+    // PRR: V5 (issue #1223). Clears only when the data folder no longer matches the stamp written
+    // when the cache was made (a data folder changed outside the launcher); never because of what
+    // the game itself wrote into userdata/.depot. Logged either way.
     {
         std::string dep_st;
         EnsureDepotOverlayConsistent(cfg.readonly_files_dir, cfg.userdata_dir, dep_st);

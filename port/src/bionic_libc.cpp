@@ -1,3 +1,11 @@
+// PRR (Project Resurrection, 2026-12-01, issue #1223): bionic's fortify checks.
+// The `_chk` shims enforce their size arguments the way bionic's fortify.cpp
+// does (log "[FORTIFY] ..." and abort), and the printf family refuses `%n`
+// ("%n not allowed on Android"). Sized formatters go through PrrPutFormatted.
+// Every changed line is marked `PRR:`. Docs: pc_port/docs/pc-bounds-checks.md.
+// 2026-12-03 (upstream cc69c45, 32-bit guest): the same checks on the ARM32 entry points
+// (guest size_t and SSIZE_MAX at 32-bit width), errno through SetBionicErrno so a refused
+// path (S4) reaches the ARM32 guest's errno.
 #include "bionic_libc.h"
 #include "config.h"
 
@@ -8,6 +16,8 @@
 #include <ws2tcpip.h>
 #include <windows.h>
 #include <bcrypt.h>
+#include "prr_stack_canary.h" // PRR: X5 stack canary (after bcrypt.h)
+#include "prr_libc_compat.h" // PRR: X7 scanf %p, X8 localeconv
 #include <direct.h>
 #include <fcntl.h>
 #include <io.h>
@@ -18,8 +28,10 @@
 #include <cctype>
 #include <cerrno>
 #include <chrono>
+#include <climits> // PRR: INT_MAX (formatter output limit)
 #include <cmath>
 #include <condition_variable>
+#include <cstdarg> // PRR: va_list for PrrFortifyFatal
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -37,6 +49,60 @@ namespace {
 // ---- Thread-local Bionic errno ----
 thread_local int tls_bionic_errno = 0;
 
+// PRR: ---- Bionic fortify failures (S6, issue #1223) ----
+// Bionic's __fortify_fatal logs "FORTIFY: <msg>" and aborts. We log the same
+// message with the guest LR, then abort. Tests may install a hook; when the hook
+// returns, the shim returns to the guest without doing the unsafe operation.
+std::atomic<FortifyFatalHookFn> g_prr_fortify_hook{nullptr};
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((format(printf, 1, 2)))
+#endif
+void PrrFortifyFatal(const char* fmt, ...) {
+    char msg[256];
+    va_list ap;
+    va_start(ap, fmt);
+    std::vsnprintf(msg, sizeof(msg), fmt, ap);
+    va_end(ap);
+    CpuContext* ctx = CpuRuntime::CurrentContext();
+    std::fprintf(stderr, "[FORTIFY] %s LR=0x%016llx\n", msg,
+                 static_cast<unsigned long long>(ctx ? ctx->GetLR() : 0));
+    std::fflush(stderr);
+    if (FortifyFatalHookFn hook = g_prr_fortify_hook.load()) {
+        hook(msg);
+        return;
+    }
+    std::abort();
+}
+
+// PRR: bionic's __check_buffer_access: claim > actual is fatal. (size_t)-1
+// ("size unknown") never trips, as in bionic.
+bool PrrCheckBufferAccess(const char* fn, const char* action, size_t claim, size_t actual) {
+    if (claim <= actual) return true;
+    PrrFortifyFatal("%s: prevented %llu-byte %s %llu-byte buffer", fn,
+                    static_cast<unsigned long long>(claim), action,
+                    static_cast<unsigned long long>(actual));
+    return false;
+}
+
+// PRR: bionic's __check_fd_set (FD_SET/FD_CLR/FD_ISSET with a known set size).
+bool PrrCheckFdSet(const char* fn, int fd, size_t set_size) {
+    constexpr size_t kFdSetSize = 1024;               // FD_SETSIZE on Android
+    constexpr size_t kFdSetBytes = kFdSetSize / 8;    // sizeof(fd_set) = 128
+    if (fd < 0) { PrrFortifyFatal("%s: file descriptor %d < 0", fn, fd); return false; }
+    if (static_cast<size_t>(fd) >= kFdSetSize) {
+        PrrFortifyFatal("%s: file descriptor %d >= FD_SETSIZE %llu", fn, fd,
+                        static_cast<unsigned long long>(kFdSetSize));
+        return false;
+    }
+    if (set_size < kFdSetBytes) {
+        PrrFortifyFatal("%s: set is too small: %llu < %llu", fn,
+                        static_cast<unsigned long long>(set_size),
+                        static_cast<unsigned long long>(kFdSetBytes));
+        return false;
+    }
+    return true;
+}
 int* ActiveErrnoPtr() {
     if (CpuRuntime* rt = CpuRuntime::CurrentRuntime(); rt && rt->IsArm32()) {
         return rt->CurrentThreadErrnoPtr();
@@ -717,12 +783,10 @@ std::string FormatAapcs64(const char* fmt, ArgReader& args) {
                 break;
             }
             case 'n': {
-                uint64_t ptr = args.NextPtr();
-                if (ptr) {
-                    bool is64 = args.is_arm32 ? (lcount >= 2) : (lcount >= 1);
-                    if (is64) *reinterpret_cast<int64_t*>(ptr) = static_cast<int64_t>(out.size());
-                    else *reinterpret_cast<int32_t*>(ptr) = static_cast<int32_t>(out.size());
-                }
+                // PRR: bionic refuses %n ("%n not allowed on Android") and aborts;
+                // the old code wrote the count through a guest pointer (S6).
+                args.NextPtr(); // consume the pointer (guest width), never write through it
+                PrrFortifyFatal("%%n not allowed on Android");
                 break;
             }
             default:
@@ -731,6 +795,24 @@ std::string FormatAapcs64(const char* fmt, ArgReader& args) {
         }
     }
     return out;
+}
+
+// PRR: one exit for the sized printf family (S6/V9). Copies `s` into a guest
+// buffer of `cap` bytes (truncating, NUL-terminated) and sets the return value.
+// cap == SIZE_MAX means no size is known (plain sprintf/vsprintf, as in bionic).
+// Output over INT_MAX fails with EOVERFLOW (75) and writes nothing, as in bionic.
+void PrrPutFormatted(CpuContext& c, char* buf, size_t cap, const std::string& s) {
+    if (s.size() > static_cast<size_t>(INT_MAX)) {
+        SetBionicErrno(75); // EOVERFLOW
+        c.SetW(0, static_cast<uint32_t>(-1));
+        return;
+    }
+    if (buf && cap > 0) {
+        size_t cp = std::min(s.size(), cap - 1);
+        std::memcpy(buf, s.data(), cp);
+        buf[cp] = '\0';
+    }
+    c.SetW(0, static_cast<uint32_t>(s.size()));
 }
 
 int SscanfAapcs64(const char* input, const char* fmt, ArgReader& args) {
@@ -1138,12 +1220,20 @@ struct BionicDataPage {
     uint32_t hostent32_addr_ptrs[2];
     uint32_t hostent32_alias_ptrs[1];
     char ctime_buf[64];
+    // PRR (X8): bionic-layout struct lconv ("C" locale) for localeconv(), and its strings.
+    alignas(8) uint8_t lconv64[prr_libc::LconvSize(8)];
+    alignas(4) uint8_t lconv32[prr_libc::LconvSize(4)];
+    char lconv_dot[2];
+    char lconv_empty[1];
 };
 static_assert(sizeof(BionicDataPage) <= 4096, "BionicDataPage must fit in one 4KB page");
 
 } // namespace
 
 int* BionicRuntime::ThreadErrnoPtr() { return ActiveErrnoPtr(); }
+
+// PRR: test-only hook for fortify failures (see bionic_libc.h).
+void SetFortifyFatalHookForTests(FortifyFatalHookFn hook) { g_prr_fortify_hook.store(hook); }
 
 BionicRuntime::BionicRuntime(CpuRuntime& cpu, ElfLoader& loader, LayeredVfs& vfs)
     : cpu_(cpu), loader_(loader), vfs_(vfs) {
@@ -1177,10 +1267,17 @@ BionicRuntime::BionicRuntime(CpuRuntime& cpu, ElfLoader& loader, LayeredVfs& vfs
     dp->toupper_ptr64 = reinterpret_cast<uint64_t>(dp->toupper_tab);
     dp->toupper_ptr32 = static_cast<uint32_t>(dp->toupper_ptr64);
     dp->timezone_val = 0;
+    // PRR (X8): localeconv() hands out this lconv, never MSVC's (a host pointer, MSVC layout).
+    dp->lconv_dot[0] = '.';
+    dp->lconv_dot[1] = '\0';
+    dp->lconv_empty[0] = '\0';
+    prr_libc::FillBionicLconv(dp->lconv64, 8, reinterpret_cast<uint64_t>(dp->lconv_dot),
+                              reinterpret_cast<uint64_t>(dp->lconv_empty));
+    prr_libc::FillBionicLconv(dp->lconv32, 4, reinterpret_cast<uint64_t>(dp->lconv_dot),
+                              reinterpret_cast<uint64_t>(dp->lconv_empty));
 
-    uint64_t canary = 0;
-    BCryptGenRandom(nullptr, reinterpret_cast<PUCHAR>(&canary), sizeof(canary), BCRYPT_USE_SYSTEM_PREFERRED_RNG);
-    canary = (canary & ~0xFFULL) | 0x52523300ULL;
+    // PRR (X5): full-entropy canary, low byte 0 (was | 0x52523300: 14 random bits on ARM32).
+    const uint64_t canary = prr_canary::MakeStackCanary(); // PRR
     dp->stack_chk_guard64 = canary;
     dp->stack_chk_guard32 = static_cast<uint32_t>(canary);
 }
@@ -1540,7 +1637,7 @@ void BionicRuntime::RegisterAll() {
     if (!cpu_.IsArm32()) {
         // Pure AArch64 machine-code implementations running 100% inside Dynarmic JIT + 64-bit fastmem.
         // Verified AArch64 encodings (disassembly-verified via Capstone):
-        const uint64_t code_strlen = cpu_.AllocateCodeStub({
+        const std::vector<uint32_t> insns_strlen = { // PRR: named, reused by __strlen_chk
             0xAA0003E1u, // mov x1, x0
             0xF240083Fu, // tst x1, #7
             0x54000080u, // b.eq word_prep
@@ -1563,7 +1660,8 @@ void BionicRuntime::RegisterAll() {
             0xCB000020u, // byte_done: sub x0, x1, x0
             0xD1000400u, // sub x0, x0, #1
             0xD65F03C0u, // ret
-        });
+        }; // PRR
+        const uint64_t code_strlen = cpu_.AllocateCodeStub(insns_strlen); // PRR
         const uint64_t code_memcmp = cpu_.AllocateCodeStub({
             0xF100205Fu, // cmp x2, #8
             0x54000123u, // b.lo byte_loop
@@ -1612,7 +1710,7 @@ void BionicRuntime::RegisterAll() {
             0x4B040060u, // diff: sub w0, w3, w4
             0xD65F03C0u, // ret
         });
-        const uint64_t code_memcpy = cpu_.AllocateCodeStub({
+        const std::vector<uint32_t> insns_memcpy = { // PRR: named, reused by __memcpy_chk
             0xAA0003E5u, // mov x5, x0
             0xF100405Fu, // cmp x2, #16
             0x540000A3u, // b.lo byte_loop
@@ -1626,8 +1724,9 @@ void BionicRuntime::RegisterAll() {
             0xD1000442u, // sub x2, x2, #1
             0x17FFFFFCu, // b byte_loop
             0xD65F03C0u, // done: ret
-        });
-        const uint64_t code_memset = cpu_.AllocateCodeStub({
+        }; // PRR
+        const uint64_t code_memcpy = cpu_.AllocateCodeStub(insns_memcpy); // PRR
+        const std::vector<uint32_t> insns_memset = { // PRR: named, reused by __memset_chk
             0xAA0003E5u, // mov x5, x0
             0x92401C21u, // and x1, x1, #0xff
             0xD2802024u, 0xF2A02024u, 0xF2C02024u, 0xF2E02024u, // x4 = 0x0101010101010101
@@ -1642,8 +1741,9 @@ void BionicRuntime::RegisterAll() {
             0xD1000442u, // sub x2, x2, #1
             0x17FFFFFDu, // b byte_loop
             0xD65F03C0u, // done: ret
-        });
-        const uint64_t code_memmove = cpu_.AllocateCodeStub({
+        }; // PRR
+        const uint64_t code_memset = cpu_.AllocateCodeStub(insns_memset); // PRR
+        const std::vector<uint32_t> insns_memmove = { // PRR: named, reused by __memmove_chk
             0xEB01001Fu, // cmp x0, x1
             0x540003C0u, // b.eq done
             0x54000083u, // b.lo fwd
@@ -1676,16 +1776,74 @@ void BionicRuntime::RegisterAll() {
             0xD1000442u, // sub x2, x2, #1
             0x17FFFFFCu, // b bwd_byte
             0xD65F03C0u, // done: ret
+        }; // PRR
+        const uint64_t code_memmove = cpu_.AllocateCodeStub(insns_memmove); // PRR
+        // PRR: the _chk entry points used to be the plain stubs, ignoring the
+        // size (S6). Now each is "check; plain body" in AArch64, still with no SVC
+        // exit on the normal path. A failed check branches (ldr x16 / br x16) to an
+        // SVC stub that reports it like bionic and aborts. x16/x17 (IP0/IP1) and
+        // x15 are caller-saved scratch under AAPCS64; the bodies use x0-x6 only.
+        //
+        // build_checked(pre, bcond_idx, cond, body, fail_pre, fail_svc):
+        //   [pre...][body...][fail_pre...][ldr x16, lit][br x16][nop?][lit lo][lit hi]
+        // pre[bcond_idx] becomes "b.<cond> fail". The body's own branches are
+        // PC-relative inside the body, so they are unchanged by the prefix.
+        auto build_checked = [this](std::vector<uint32_t> code, size_t bcond_idx, uint32_t cond,
+                                    const std::vector<uint32_t>& body,
+                                    const std::vector<uint32_t>& fail_pre, uint64_t fail_svc) {
+            code.insert(code.end(), body.begin(), body.end());
+            const size_t fail_idx = code.size();
+            const uint32_t boff = static_cast<uint32_t>(fail_idx - bcond_idx);
+            code[bcond_idx] = 0x54000000u | ((boff & 0x7FFFFu) << 5) | cond; // b.<cond> fail
+            code.insert(code.end(), fail_pre.begin(), fail_pre.end());
+            const size_t ldr_idx = code.size();
+            code.push_back(0);            // ldr x16, lit (patched below)
+            code.push_back(0xD61F0200u);  // br x16
+            if (code.size() % 2) code.push_back(0xD503201Fu); // nop: 8-byte align the literal
+            const size_t lit_idx = code.size();
+            code[ldr_idx] = 0x58000000u | (static_cast<uint32_t>(lit_idx - ldr_idx) << 5) | 16u;
+            code.push_back(static_cast<uint32_t>(fail_svc));
+            code.push_back(static_cast<uint32_t>(fail_svc >> 32));
+            return cpu_.AllocateCodeStub(code);
+        };
+        constexpr uint32_t kCondHs = 0x2, kCondHi = 0x8;
+        // (dst, src_or_c, n, dst_len): n > dst_len is fatal. -1 never trips.
+        auto mem_chk = [&](const char* name, const std::vector<uint32_t>& body) {
+            std::string label = std::string("__") + name + "_chk(fail)";
+            const uint64_t fail = cpu_.AllocateSvcStub(label, [name](CpuContext& c) {
+                PrrCheckBufferAccess(name, "write into", static_cast<size_t>(c.GetX(2)),
+                                     static_cast<size_t>(c.GetX(3)));
+            });
+            return build_checked({0xEB03005Fu /* cmp x2, x3 */, 0 /* b.hi fail */}, 1, kCondHi,
+                                 body, {}, fail);
+        };
+        const uint64_t code_memcpy_chk = mem_chk("memcpy", insns_memcpy);
+        const uint64_t code_memmove_chk = mem_chk("memmove", insns_memmove);
+        const uint64_t code_memset_chk = mem_chk("memset", insns_memset);
+        // __strlen_chk(s, s_len): bionic runs strlen, then len >= s_len is fatal.
+        const uint64_t strlen_fail = cpu_.AllocateSvcStub("__strlen_chk(fail)", [](CpuContext& c) {
+            PrrFortifyFatal("strlen: detected oob read of %llu bytes from %llu-byte buffer",
+                            static_cast<unsigned long long>(c.GetX(0)),
+                            static_cast<unsigned long long>(c.GetX(1)));
         });
+        const uint64_t code_strlen_chk = build_checked({
+            0xAA0103F1u, // mov x17, x1      (s_len)
+            0xAA1E03EFu, // mov x15, x30
+            0x94000005u, // bl body          (index 7)
+            0xAA0F03FEu, // mov x30, x15
+            0xEB11001Fu, // cmp x0, x17
+            0,           // b.hs fail
+            0xD65F03C0u, // ret
+        }, 5, kCondHs, insns_strlen, {0xAA1103E1u /* mov x1, x17 */}, strlen_fail);
         loader_.RegisterHostAddress("memcpy", code_memcpy);
-        loader_.RegisterHostAddress("__memcpy_chk", code_memcpy);
+        loader_.RegisterHostAddress("__memcpy_chk", code_memcpy_chk); // PRR
         loader_.RegisterHostAddress("memmove", code_memmove);
-        loader_.RegisterHostAddress("__memmove_chk", code_memmove);
+        loader_.RegisterHostAddress("__memmove_chk", code_memmove_chk); // PRR
         loader_.RegisterHostAddress("memset", code_memset);
-        loader_.RegisterHostAddress("__memset_chk", code_memset);
+        loader_.RegisterHostAddress("__memset_chk", code_memset_chk); // PRR
         loader_.RegisterHostAddress("memcmp", code_memcmp);
         loader_.RegisterHostAddress("strlen", code_strlen);
-        loader_.RegisterHostAddress("__strlen_chk", code_strlen);
+        loader_.RegisterHostAddress("__strlen_chk", code_strlen_chk); // PRR
         loader_.RegisterHostAddress("strcmp", code_strcmp);
         loader_.RegisterHostAddress("strncmp", code_strncmp);
     } else {
@@ -1702,17 +1860,42 @@ void BionicRuntime::RegisterAll() {
             const char* s = reinterpret_cast<const char*>(c.GetX(0));
             c.SetX(0, s ? std::strlen(s) : 0);
         };
+        // PRR: S6 on ARM32. Upstream registered the _chk entry points as the plain
+        // functions, ignoring the size. (dst, src_or_c, n, dst_len): n > dst_len is
+        // fatal, as on ARM64 above. Guest size_t is 32-bit here: GetX zero-extends,
+        // so "size unknown" is 0xFFFFFFFF and never trips for a 32-bit n.
+        auto mem_chk32 = [](const char* name, SvcHandlerFn body) {
+            return [name, body](CpuContext& c) {
+                if (!PrrCheckBufferAccess(name, "write into", static_cast<size_t>(c.GetX(2)),
+                                          static_cast<size_t>(c.GetX(3)))) {
+                    return; // r0 is still dst, as bionic would return had it not aborted
+                }
+                body(c);
+            };
+        };
         fn("memcpy", do_memcpy);
-        fn("__memcpy_chk", do_memcpy);
+        fn("__memcpy_chk", mem_chk32("memcpy", do_memcpy)); // PRR
         fn("memmove", do_memmove);
-        fn("__memmove_chk", do_memmove);
+        fn("__memmove_chk", mem_chk32("memmove", do_memmove)); // PRR
         fn("memset", do_memset);
-        fn("__memset_chk", do_memset);
+        fn("__memset_chk", mem_chk32("memset", do_memset)); // PRR
         fn("memcmp", [](CpuContext& c) {
             c.SetW(0, static_cast<uint32_t>(std::memcmp(reinterpret_cast<const void*>(c.GetX(0)), reinterpret_cast<const void*>(c.GetX(1)), static_cast<size_t>(c.GetX(2)))));
         });
         fn("strlen", do_strlen);
-        fn("__strlen_chk", do_strlen);
+        // PRR: S6 on ARM32. __strlen_chk(s, s_len): bionic runs strlen, then
+        // len >= s_len is fatal (upstream: plain strlen).
+        fn("__strlen_chk", [](CpuContext& c) { // PRR
+            const char* s = reinterpret_cast<const char*>(c.GetX(0));
+            const size_t s_len = static_cast<size_t>(c.GetX(1));
+            const size_t len = s ? std::strlen(s) : 0;
+            if (len >= s_len) {
+                PrrFortifyFatal("strlen: detected oob read of %llu bytes from %llu-byte buffer",
+                                static_cast<unsigned long long>(len),
+                                static_cast<unsigned long long>(s_len));
+            }
+            c.SetX(0, len);
+        });
         fn("strcmp", [](CpuContext& c) {
             c.SetW(0, static_cast<uint32_t>(std::strcmp(reinterpret_cast<const char*>(c.GetX(0)), reinterpret_cast<const char*>(c.GetX(1)))));
         });
@@ -1749,16 +1932,84 @@ void BionicRuntime::RegisterAll() {
     fn("strnlen", [](CpuContext& c) { c.SetX(0, ::strnlen(reinterpret_cast<const char*>(c.GetX(0)), static_cast<size_t>(c.GetX(1)))); });
     fn("strcasecmp", [](CpuContext& c) { c.SetW(0, static_cast<uint32_t>(_stricmp(reinterpret_cast<const char*>(c.GetX(0)), reinterpret_cast<const char*>(c.GetX(1))))); });
     fn("strcpy", [](CpuContext& c) { c.SetX(0, reinterpret_cast<uint64_t>(std::strcpy(reinterpret_cast<char*>(c.GetX(0)), reinterpret_cast<const char*>(c.GetX(1))))); });
-    fn("__strcpy_chk", [](CpuContext& c) { c.SetX(0, reinterpret_cast<uint64_t>(std::strcpy(reinterpret_cast<char*>(c.GetX(0)), reinterpret_cast<const char*>(c.GetX(1))))); });
+    // PRR: (dst, src, dst_len): bionic checks strlen(src) + 1 <= dst_len (S6).
+    fn("__strcpy_chk", [](CpuContext& c) {
+        char* dst = reinterpret_cast<char*>(c.GetX(0));
+        const char* src = reinterpret_cast<const char*>(c.GetX(1));
+        c.SetX(0, reinterpret_cast<uint64_t>(dst));
+        if (!PrrCheckBufferAccess("strcpy", "write into", std::strlen(src) + 1, static_cast<size_t>(c.GetX(2)))) return;
+        std::strcpy(dst, src);
+    });
     fn("strncpy", [](CpuContext& c) { c.SetX(0, reinterpret_cast<uint64_t>(std::strncpy(reinterpret_cast<char*>(c.GetX(0)), reinterpret_cast<const char*>(c.GetX(1)), static_cast<size_t>(c.GetX(2))))); });
-    fn("__strncpy_chk", [](CpuContext& c) { c.SetX(0, reinterpret_cast<uint64_t>(std::strncpy(reinterpret_cast<char*>(c.GetX(0)), reinterpret_cast<const char*>(c.GetX(1)), static_cast<size_t>(c.GetX(2))))); });
-    fn("__strncpy_chk2", [](CpuContext& c) { c.SetX(0, reinterpret_cast<uint64_t>(std::strncpy(reinterpret_cast<char*>(c.GetX(0)), reinterpret_cast<const char*>(c.GetX(1)), static_cast<size_t>(c.GetX(2))))); });
+    // PRR: (dst, src, n, dst_len): bionic checks n <= dst_len (S6).
+    fn("__strncpy_chk", [](CpuContext& c) {
+        char* dst = reinterpret_cast<char*>(c.GetX(0));
+        size_t n = static_cast<size_t>(c.GetX(2));
+        c.SetX(0, reinterpret_cast<uint64_t>(dst));
+        if (!PrrCheckBufferAccess("strncpy", "write into", n, static_cast<size_t>(c.GetX(3)))) return;
+        std::strncpy(dst, reinterpret_cast<const char*>(c.GetX(1)), n);
+    });
+    // PRR: (dst, src, n, dst_len, src_len): bionic checks n <= dst_len, and when
+    // n > src_len that src has a NUL inside its src_len bytes (S6).
+    fn("__strncpy_chk2", [](CpuContext& c) {
+        char* dst = reinterpret_cast<char*>(c.GetX(0));
+        const char* src = reinterpret_cast<const char*>(c.GetX(1));
+        size_t n = static_cast<size_t>(c.GetX(2));
+        size_t src_len = static_cast<size_t>(c.GetX(4));
+        c.SetX(0, reinterpret_cast<uint64_t>(dst));
+        if (!PrrCheckBufferAccess("strncpy", "write into", n, static_cast<size_t>(c.GetX(3)))) return;
+        if (n > src_len && ::strnlen(src, src_len) == src_len) {
+            PrrFortifyFatal("strncpy: detected read past end of %llu-byte buffer",
+                            static_cast<unsigned long long>(src_len));
+            return;
+        }
+        std::strncpy(dst, src, n);
+    });
     fn("strcat", [](CpuContext& c) { c.SetX(0, reinterpret_cast<uint64_t>(std::strcat(reinterpret_cast<char*>(c.GetX(0)), reinterpret_cast<const char*>(c.GetX(1))))); });
-    fn("__strcat_chk", [](CpuContext& c) { c.SetX(0, reinterpret_cast<uint64_t>(std::strcat(reinterpret_cast<char*>(c.GetX(0)), reinterpret_cast<const char*>(c.GetX(1))))); });
+    // PRR: (dst, src, dst_buf_size): bionic aborts if dst has no NUL inside the
+    // buffer or dst + src + NUL doesn't fit (S6).
+    fn("__strcat_chk", [](CpuContext& c) {
+        char* dst = reinterpret_cast<char*>(c.GetX(0));
+        const char* src = reinterpret_cast<const char*>(c.GetX(1));
+        size_t cap = static_cast<size_t>(c.GetX(2));
+        c.SetX(0, reinterpret_cast<uint64_t>(dst));
+        size_t dlen = ::strnlen(dst, cap);
+        if (dlen == cap || std::strlen(src) >= cap - dlen) {
+            PrrFortifyFatal("strcat: prevented write past end of %llu-byte buffer",
+                            static_cast<unsigned long long>(cap));
+            return;
+        }
+        std::strcat(dst, src);
+    });
     fn("strchr", [](CpuContext& c) { c.SetX(0, reinterpret_cast<uint64_t>(std::strchr(reinterpret_cast<const char*>(c.GetX(0)), static_cast<int>(c.GetW(1))))); });
-    fn("__strchr_chk", [](CpuContext& c) { c.SetX(0, reinterpret_cast<uint64_t>(std::strchr(reinterpret_cast<const char*>(c.GetX(0)), static_cast<int>(c.GetW(1))))); });
+    // PRR: (s, ch, s_len): bionic scans at most s_len bytes; running off the end
+    // before finding ch or the NUL is fatal (S6).
+    fn("__strchr_chk", [](CpuContext& c) {
+        const char* p = reinterpret_cast<const char*>(c.GetX(0));
+        const char ch = static_cast<char>(c.GetW(1));
+        size_t left = static_cast<size_t>(c.GetX(2));
+        c.SetX(0, 0);
+        for (;; ++p, --left) {
+            if (left == 0) { PrrFortifyFatal("strchr: prevented read past end of buffer"); return; }
+            if (*p == ch) { c.SetX(0, reinterpret_cast<uint64_t>(p)); return; }
+            if (*p == '\0') return;
+        }
+    });
     fn("strrchr", [](CpuContext& c) { c.SetX(0, reinterpret_cast<uint64_t>(std::strrchr(reinterpret_cast<const char*>(c.GetX(0)), static_cast<int>(c.GetW(1))))); });
-    fn("__strrchr_chk", [](CpuContext& c) { c.SetX(0, reinterpret_cast<uint64_t>(std::strrchr(reinterpret_cast<const char*>(c.GetX(0)), static_cast<int>(c.GetW(1))))); });
+    // PRR: (s, ch, s_len): as __strchr_chk, keeping the last match (S6).
+    fn("__strrchr_chk", [](CpuContext& c) {
+        const char* p = reinterpret_cast<const char*>(c.GetX(0));
+        const char ch = static_cast<char>(c.GetW(1));
+        size_t left = static_cast<size_t>(c.GetX(2));
+        const char* last = nullptr;
+        c.SetX(0, 0);
+        for (;; ++p, --left) {
+            if (left == 0) { PrrFortifyFatal("strrchr: prevented read past end of buffer"); return; }
+            if (*p == ch) last = p;
+            if (*p == '\0') break;
+        }
+        c.SetX(0, reinterpret_cast<uint64_t>(last));
+    });
     fn("strstr", [](CpuContext& c) { c.SetX(0, reinterpret_cast<uint64_t>(std::strstr(reinterpret_cast<const char*>(c.GetX(0)), reinterpret_cast<const char*>(c.GetX(1))))); });
     fn("strpbrk", [](CpuContext& c) { c.SetX(0, reinterpret_cast<uint64_t>(std::strpbrk(reinterpret_cast<const char*>(c.GetX(0)), reinterpret_cast<const char*>(c.GetX(1))))); });
     fn("strspn", [](CpuContext& c) { c.SetX(0, std::strspn(reinterpret_cast<const char*>(c.GetX(0)), reinterpret_cast<const char*>(c.GetX(1)))); });
@@ -1877,7 +2128,12 @@ void BionicRuntime::RegisterAll() {
     fn("freelocale", [](CpuContext&) {});
     fn("uselocale", [](CpuContext& c) { c.SetX(0, 0x1001); });
     fn("setlocale", [this](CpuContext& c) { c.SetX(0, cpu_.InternGuestString("C")); });
-    fn("localeconv", [](CpuContext& c) { c.SetX(0, reinterpret_cast<uint64_t>(std::localeconv())); });
+    // PRR (X8): bionic's "C" lconv from the data page (below 4 GiB, bionic layout), as Android's
+    // localeconv() always returns; was MSVC's lconv, truncated for 32-bit guests.
+    fn("localeconv", [this](CpuContext& c) {
+        auto* dp = reinterpret_cast<BionicDataPage*>(data_page_);
+        c.SetX(0, reinterpret_cast<uint64_t>(c.IsArm32() ? dp->lconv32 : dp->lconv64));
+    });
     auto do_strcoll = [](CpuContext& c) {
         c.SetW(0, static_cast<uint32_t>(std::strcmp(reinterpret_cast<const char*>(c.GetX(0)), reinterpret_cast<const char*>(c.GetX(1)))));
     };
@@ -2157,20 +2413,16 @@ void BionicRuntime::RegisterAll() {
         const char* fmt = reinterpret_cast<const char*>(c.GetX(2));
         auto r = ArgReader::FromDirect(c, 3, 0);
         std::string s = FormatAapcs64(fmt, r);
-        if (buf && sz > 0) {
-            size_t cp = std::min(s.size(), sz - 1);
-            std::memcpy(buf, s.data(), cp);
-            buf[cp] = '\0';
-        }
-        c.SetW(0, static_cast<uint32_t>(s.size()));
+        PrrPutFormatted(c, buf, sz, s); // PRR: shared bounded copy (S6)
     });
     fn("sprintf", [](CpuContext& c) {
         char* buf = reinterpret_cast<char*>(c.GetX(0));
         const char* fmt = reinterpret_cast<const char*>(c.GetX(1));
         auto r = ArgReader::FromDirect(c, 2, 0);
         std::string s = FormatAapcs64(fmt, r);
-        if (buf) std::memcpy(buf, s.c_str(), s.size() + 1);
-        c.SetW(0, static_cast<uint32_t>(s.size()));
+        // PRR: no size is known for plain sprintf, as in bionic (the compiler
+        // uses __vsprintf_chk when it knows one); INT_MAX limit only (S6).
+        PrrPutFormatted(c, buf, SIZE_MAX, s);
     });
     fn("vsnprintf", [](CpuContext& c) {
         char* buf = reinterpret_cast<char*>(c.GetX(0));
@@ -2178,33 +2430,33 @@ void BionicRuntime::RegisterAll() {
         const char* fmt = reinterpret_cast<const char*>(c.GetX(2));
         auto r = ArgReader::FromVaList(c, c.GetX(3));
         std::string s = FormatAapcs64(fmt, r);
-        if (buf && sz > 0) {
-            size_t cp = std::min(s.size(), sz - 1);
-            std::memcpy(buf, s.data(), cp);
-            buf[cp] = '\0';
-        }
-        c.SetW(0, static_cast<uint32_t>(s.size()));
+        PrrPutFormatted(c, buf, sz, s); // PRR: shared bounded copy (S6)
     });
     fn("__vsnprintf_chk", [](CpuContext& c) {
         char* buf = reinterpret_cast<char*>(c.GetX(0));
         size_t sz = static_cast<size_t>(c.GetX(1));
+        size_t slen = static_cast<size_t>(c.GetX(3)); // PRR: compiler's buffer size
         const char* fmt = reinterpret_cast<const char*>(c.GetX(4));
+        // PRR: bionic: supplied size > real buffer size is fatal (S6).
+        if (!PrrCheckBufferAccess("vsnprintf", "write into", sz, slen)) { c.SetW(0, static_cast<uint32_t>(-1)); return; }
         auto r = ArgReader::FromVaList(c, c.GetX(5));
         std::string s = FormatAapcs64(fmt, r);
-        if (buf && sz > 0) {
-            size_t cp = std::min(s.size(), sz - 1);
-            std::memcpy(buf, s.data(), cp);
-            buf[cp] = '\0';
-        }
-        c.SetW(0, static_cast<uint32_t>(s.size()));
+        PrrPutFormatted(c, buf, sz, s); // PRR: shared bounded copy (S6)
     });
     fn("__vsprintf_chk", [](CpuContext& c) {
         char* buf = reinterpret_cast<char*>(c.GetX(0));
+        size_t slen = static_cast<size_t>(c.GetX(2)); // PRR: compiler's buffer size
         const char* fmt = reinterpret_cast<const char*>(c.GetX(3));
         auto r = ArgReader::FromVaList(c, c.GetX(4));
         std::string s = FormatAapcs64(fmt, r);
-        if (buf) std::memcpy(buf, s.c_str(), s.size() + 1);
-        c.SetW(0, static_cast<uint32_t>(s.size()));
+        // PRR: bionic: result >= slen is fatal (S6). We check before writing.
+        if (s.size() >= slen) {
+            PrrFortifyFatal("vsprintf: prevented write past end of %llu-byte buffer",
+                            static_cast<unsigned long long>(slen));
+            c.SetW(0, static_cast<uint32_t>(-1));
+            return;
+        }
+        PrrPutFormatted(c, buf, slen, s);
     });
     fn("vasprintf", [this](CpuContext& c) {
         uint64_t outp_addr = c.GetX(0);
@@ -2248,48 +2500,9 @@ void BionicRuntime::RegisterAll() {
     });
     fn("puts", [](CpuContext& c) { c.SetW(0, static_cast<uint32_t>(std::puts(reinterpret_cast<const char*>(c.GetX(0))))); });
     fn("perror", [](CpuContext& c) { std::perror(reinterpret_cast<const char*>(c.GetX(0))); });
+    // PRR (X7): moved to prr_libc_compat.h; on 32-bit guests %p is scanned as %x (4 bytes).
     auto translate_scanf_fmt = [a32](const char* fmt) -> std::pair<std::string, int> {
-        // On AArch64 (LP64), %ld/%lu/%lx/%zd are 64-bit, while on ARM32 (ILP32) they are 32-bit like MSVC.
-        std::string out;
-        int nargs = 0;
-        if (!fmt) return {out, 0};
-        for (const char* p = fmt; *p; ) {
-            if (*p != '%') { out.push_back(*p++); continue; }
-            out.push_back(*p++);
-            if (*p == '%') { out.push_back(*p++); continue; }
-            bool suppress = false;
-            if (*p == '*') { suppress = true; out.push_back(*p++); }
-            while (*p >= '0' && *p <= '9') out.push_back(*p++);
-            if (!a32 && *p == 'l' && p[1] != 'l' &&
-                (p[1] == 'd' || p[1] == 'i' || p[1] == 'u' || p[1] == 'o' || p[1] == 'x' || p[1] == 'X')) {
-                out.append("ll");
-                ++p;
-            } else if (*p == 'j' || (!a32 && (*p == 'z' || *p == 't'))) {
-                out.append("ll");
-                ++p;
-            } else if (a32 && (*p == 'z' || *p == 't')) {
-                ++p; // 32-bit int on ARM32
-            } else if (*p == 'l' && p[1] == 'l') {
-                out.append("ll");
-                p += 2;
-            } else if (*p == 'h' && p[1] == 'h') {
-                out.append("hh");
-                p += 2;
-            } else if (*p == 'h' || *p == 'l' || *p == 'L') {
-                out.push_back(*p++);
-            }
-            if (*p == '[') {
-                out.push_back(*p++);
-                if (*p == '^') out.push_back(*p++);
-                if (*p == ']') out.push_back(*p++);
-                while (*p && *p != ']') out.push_back(*p++);
-                if (*p == ']') out.push_back(*p++);
-            } else if (*p) {
-                out.push_back(*p++);
-            }
-            if (!suppress) ++nargs;
-        }
-        return {out, nargs};
+        return prr_libc::TranslateScanfFmt(fmt, a32);
     };
     fn("sscanf", [translate_scanf_fmt](CpuContext& c) {
         const char* str = reinterpret_cast<const char*>(c.GetX(0));
@@ -2450,6 +2663,8 @@ void BionicRuntime::RegisterAll() {
             }
         } else {
             host_p = vfs_.ResolveRead(p);
+            // PRR: S4, a refused path reads as a missing file (ENOENT).
+            if (host_p.empty()) { SetBionicErrno(2); c.SetX(0, 0); return; }
         }
         std::string bin_mode;
         for (const char* q = m; *q; ++q) {
@@ -2491,6 +2706,14 @@ void BionicRuntime::RegisterAll() {
         c.SetX(0, std::fwrite(reinterpret_cast<const void*>(c.GetX(0)), static_cast<size_t>(c.GetX(1)), static_cast<size_t>(c.GetX(2)), ResolveFilePtr(c.GetX(3))));
     });
     fn("__fwrite_chk", [](CpuContext& c) {
+        // PRR: (buf, size, count, stream, buf_size): bionic checks size * count
+        // for overflow and against buf_size (S6).
+        size_t fw_size = static_cast<size_t>(c.GetX(1)), fw_count = static_cast<size_t>(c.GetX(2));
+        c.SetX(0, 0);
+        // PRR: the guest's size_t: 32-bit on ARM32, so overflow is checked at that width.
+        const size_t fw_max = c.IsArm32() ? static_cast<size_t>(UINT32_MAX) : SIZE_MAX;
+        if (fw_count != 0 && fw_size > fw_max / fw_count) { PrrFortifyFatal("fwrite: size * count overflows"); return; }
+        if (!PrrCheckBufferAccess("fwrite", "read from", fw_size * fw_count, static_cast<size_t>(c.GetX(4)))) return;
         c.SetX(0, std::fwrite(reinterpret_cast<const void*>(c.GetX(0)), static_cast<size_t>(c.GetX(1)), static_cast<size_t>(c.GetX(2)), ResolveFilePtr(c.GetX(3))));
     });
     auto do_fseek = [](CpuContext& c) {
@@ -2522,7 +2745,8 @@ void BionicRuntime::RegisterAll() {
         int acc = lflags & 3;
         bool write_mode = (acc == 1 || acc == 2 || (lflags & 0100) || (lflags & 01000) || (lflags & 02000));
         std::filesystem::path host_p = write_mode ? vfs_.ResolveWrite(p) : vfs_.ResolveRead(p);
-        if (host_p.empty()) { SetBionicErrno(13); c.SetW(0, static_cast<uint32_t>(-1)); return; }
+        // PRR: S4, a refused read is ENOENT (a missing file); a refused write stays EACCES.
+        if (host_p.empty()) { SetBionicErrno(write_mode ? 13 : 2); c.SetW(0, static_cast<uint32_t>(-1)); return; }
         if ((acc == 2 || (lflags & 02000)) && !std::filesystem::exists(host_p)) {
             auto ro = vfs_.ResolveRead(p);
             if (!ro.empty() && ro != host_p && std::filesystem::exists(ro)) {
@@ -2566,6 +2790,19 @@ void BionicRuntime::RegisterAll() {
         c.SetX(0, static_cast<uint64_t>(static_cast<int64_t>(r)));
     });
     fn("__read_chk", [](CpuContext& c) {
+        // PRR: (fd, buf, count, buf_size): bionic checks count <= SSIZE_MAX and
+        // count <= buf_size (S6). Only these checks are ours; the rest is upstream's.
+        {
+            size_t rc_count = static_cast<size_t>(c.GetX(2));
+            c.SetX(0, static_cast<uint64_t>(-1LL));
+            // PRR: the guest's SSIZE_MAX: INT32_MAX on ARM32, INT64_MAX on ARM64.
+            const size_t rc_max = c.IsArm32() ? static_cast<size_t>(INT32_MAX) : static_cast<size_t>(INT64_MAX);
+            if (rc_count > rc_max) {
+                PrrFortifyFatal("read: count %llu > SSIZE_MAX", static_cast<unsigned long long>(rc_count));
+                return;
+            }
+            if (!PrrCheckBufferAccess("read", "write into", rc_count, static_cast<size_t>(c.GetX(3)))) return;
+        }
         int fd = static_cast<int>(c.GetW(0));
         if (fd == 0) { c.SetX(0, 0); return; }
         SOCKET s = INVALID_SOCKET;
@@ -2710,6 +2947,8 @@ void BionicRuntime::RegisterAll() {
         uint64_t out_addr = c.GetX(1);
         if (!p || !out_addr) { SetBionicErrno(14); c.SetW(0, static_cast<uint32_t>(-1)); return; }
         auto hp = vfs_.ResolveRead(p);
+        // PRR: S4, a refused path reads as a missing file (ENOENT).
+        if (hp.empty()) { SetBionicErrno(2); c.SetW(0, static_cast<uint32_t>(-1)); return; }
         struct _stat64 ws{};
         if (_wstat64(hp.c_str(), &ws) != 0) {
             SyncErrno();
@@ -3852,11 +4091,13 @@ void BionicRuntime::RegisterAll() {
     });
     fn("__FD_SET_chk", [](CpuContext& c) {
         int fd = static_cast<int>(c.GetW(0));
+        if (!PrrCheckFdSet("FD_SET", fd, static_cast<size_t>(c.GetX(2)))) return; // PRR: bionic check (S6)
         auto* bits = reinterpret_cast<uint64_t*>(c.GetX(1));
         if (bits && fd >= 0 && fd < 1024) bits[fd / 64] |= (1ULL << (fd % 64));
     });
     fn("__FD_ISSET_chk", [](CpuContext& c) {
         int fd = static_cast<int>(c.GetW(0));
+        if (!PrrCheckFdSet("FD_ISSET", fd, static_cast<size_t>(c.GetX(2)))) { c.SetW(0, 0); return; } // PRR: bionic check (S6)
         auto* bits = reinterpret_cast<const uint64_t*>(c.GetX(1));
         int set = (bits && fd >= 0 && fd < 1024 && (bits[fd / 64] & (1ULL << (fd % 64)))) ? 1 : 0;
         c.SetW(0, static_cast<uint32_t>(set));
@@ -4088,8 +4329,9 @@ void BionicRuntime::RegisterAll() {
         const char* fmt = reinterpret_cast<const char*>(c.GetX(1));
         auto r = ArgReader::FromVaList(c, c.GetX(2));
         std::string s = FormatAapcs64(fmt, r);
-        if (buf) std::memcpy(buf, s.c_str(), s.size() + 1);
-        c.SetW(0, static_cast<uint32_t>(s.size()));
+        // PRR: no size is known for plain vsprintf, as in bionic; %n refused and
+        // INT_MAX limit via the shared helper (V9). The 14.0.1 lib doesn't import it.
+        PrrPutFormatted(c, buf, SIZE_MAX, s);
     });
     fn("chmod", [](CpuContext& c) { c.SetW(0, 0); });
     fn("getuid", [](CpuContext& c) { c.SetW(0, 1000); });
@@ -4408,7 +4650,8 @@ void BionicRuntime::RegisterAll() {
         if (!path || !mode) { c.SetX(0, 0); return; }
         bool writing = (std::strchr(mode, 'w') != nullptr || std::strchr(mode, 'a') != nullptr);
         auto resolved = writing ? vfs_.ResolveWrite(path) : vfs_.ResolveRead(path);
-        if (resolved.empty()) { c.SetX(0, 0); return; }
+        // PRR: S4/V9, refused like open(): ENOENT for a read, EACCES for a write.
+        if (resolved.empty()) { SetBionicErrno(writing ? 13 : 2); c.SetX(0, 0); return; }
         gzFile f = ::gzopen_w(resolved.c_str(), mode);
         c.SetX(0, WrapGzFile(cpu_, f));
     });

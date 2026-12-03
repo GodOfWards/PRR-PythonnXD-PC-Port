@@ -843,13 +843,18 @@ void FiremintRuntime::RegisterClasses() {
         d.static_methods["toggleIdleMode"] = [](FakeJvm&, uint64_t, const auto&) { return JniVal::Void(); };
         d.static_methods["memoryProbe"] = [](FakeJvm&, uint64_t, const auto&) { return JniVal::Void(); };
         d.static_methods["exitApp"] = [this](FakeJvm&, uint64_t, const auto&) { should_exit_ = true; return JniVal::Void(); };
-        d.static_methods["openURL"] = [](FakeJvm& j, uint64_t, const auto& a) {
+        d.static_methods["openURL"] = [this](FakeJvm& j, uint64_t, const auto& a) {
             if (!a.empty()) {
                 std::string url = j.GetStringUtf(a[0].AsObj());
                 std::string low = url;
                 std::transform(low.begin(), low.end(), low.begin(),
                                [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-                if (low.rfind("https://", 0) == 0 || low.rfind("http://", 0) == 0) {
+                // PRR: offline, the game opens no web page either (issue #1223, S1;
+                // pc_port/docs/pc-online-safety.md). Upstream v1.3.0 dropped this check.
+                const bool web = low.rfind("https://", 0) == 0 || low.rfind("http://", 0) == 0;
+                if (web && !cfg_.online_mode) {
+                    std::fprintf(stdout, "[OFFLINE] Platform.openURL suppressed: %s\n", url.c_str());
+                } else if (web) {
                     int wlen = MultiByteToWideChar(CP_UTF8, 0, url.c_str(), static_cast<int>(url.size()), nullptr, 0);
                     if (wlen > 0) {
                         std::wstring wurl(static_cast<size_t>(wlen), L'\0');

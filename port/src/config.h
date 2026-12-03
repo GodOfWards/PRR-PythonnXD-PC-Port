@@ -1,10 +1,15 @@
 #pragma once
 
+#include <cctype>
 #include <filesystem>
 #include <string>
 
 inline constexpr const char* kPortVersion = "1.4.0";
 inline constexpr const char* kGithubRepoSlug = "PythonnXD/Real-Racing-3-PC-Port";
+// PRR (Project Resurrection, 2026-11-30): the self-updater installs release zips
+// from GitHub with no hash or signature check, so it is off in PRR builds. When
+// false, the updater never contacts GitHub and the launcher hides its controls.
+inline constexpr bool kUpdaterEnabled = false;
 inline constexpr const char* kDonationUrl = "https://buymeacoffee.com/paithon_xd";
 
 enum class WindowMode {
@@ -94,6 +99,30 @@ bool IsVerboseLogging();
 // Portable path resolution (works in both standalone release folder and dev port/build/ tree).
 std::filesystem::path GetExecutableDir();
 std::filesystem::path GetPortBaseDir();
+// PRR (issue #1223): true for a version profile id the port itself makes (SanitizeVersionProfileId's
+// form): 1-48 chars of A-Z a-z 0-9 . _ -, not starting with '.' or '-', not ending in '.', and not a
+// Windows device name (CON, NUL, COM1, ...). versions/<id> is used only for such ids.
+// Inline (no Windows headers) so tests/test_version_profiles.cpp runs on any OS.
+inline bool IsSafeVersionProfileId(const std::string& id) {
+    if (id.empty() || id.size() > 48) return false;
+    for (unsigned char c : id) {
+        const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+                        c == '.' || c == '_' || c == '-';
+        if (!ok) return false;
+    }
+    if (id.front() == '.' || id.front() == '-' || id.back() == '.') return false;
+    // Windows opens these as devices in any folder, also with an extension (nul.txt).
+    std::string stem = id.substr(0, id.find('.'));
+    for (auto& ch : stem) ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+    if (stem == "CON" || stem == "PRN" || stem == "AUX" || stem == "NUL") {
+        return false;
+    }
+    if (stem.size() == 4 && (stem.rfind("COM", 0) == 0 || stem.rfind("LPT", 0) == 0) &&
+        stem[3] >= '0' && stem[3] <= '9') {
+        return false;
+    }
+    return true;
+}
 std::filesystem::path ResolveDefaultConfigPath();
 void ApplyPortableDefaultPaths(PcConfig& cfg);
 

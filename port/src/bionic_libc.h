@@ -70,6 +70,13 @@ struct BionicDirent {
     char     d_name[256];
 };
 
+// PRR (Project Resurrection, 2026-12-01, issue #1223): bionic fortify failures
+// (a `_chk` size exceeded, `%n` in a format) log "[FORTIFY] ..." and abort, as on
+// Android. Tests only: with a hook set, the hook gets the message and the shim
+// returns to the guest without doing the unsafe operation instead of aborting.
+using FortifyFatalHookFn = void (*)(const char* msg);
+void SetFortifyFatalHookForTests(FortifyFatalHookFn hook);
+
 // Optional hook for dlopen("libOpenSLES.so") etc.
 using CustomDlResolverFn = std::function<uint64_t(const std::string& lib_name, const std::string& sym_name)>;
 

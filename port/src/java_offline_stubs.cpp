@@ -5,12 +5,18 @@
 #include <bcrypt.h>
 #include <shellapi.h>
 #include <winhttp.h>
+#include <wincrypt.h>  // PRR: certificate checks (prr_tls_pins.h, issue #1223)
+
+#include "prr_tls_pins.h"  // PRR: our CA for servers.devel60.net
+
+#pragma comment(lib, "crypt32.lib")  // PRR: Cert* functions; linked here so CMakeLists.txt is unchanged
 
 #include <algorithm>
 #include <atomic>
 #include <cctype>
 #include <cstdio>
 #include <cstring>
+#include <cwctype>  // PRR: std::towlower (PrrCrack)
 #include <filesystem>
 #include <fstream>
 #include <memory>
@@ -45,9 +51,18 @@ std::string ToLowerStr(std::string s) {
     return s;
 }
 
+// PRR: offline, the game opens no web page (issue #1223, S1;
+// pc_port/docs/pc-online-safety.md). Upstream checked `online` at each caller
+// until v1.3.0, which dropped those checks and added callers; the check is
+// here now so it covers every one. Set by RegisterOfflineStubs.
+bool g_prr_online = false;
+
 void OpenBrowserUrlIfHttp(const std::string& url) {
     std::string low = ToLowerStr(url);
-    if (low.rfind("https://", 0) == 0 || low.rfind("http://", 0) == 0) {
+    const bool web = low.rfind("https://", 0) == 0 || low.rfind("http://", 0) == 0;  // PRR
+    if (web && !g_prr_online) {  // PRR
+        std::fprintf(stdout, "[OFFLINE] Browser URL suppressed: %s\n", url.c_str());
+    } else if (web) {  // PRR: was the https/http test
         std::fprintf(stdout, "[RR3] Opening URL in browser: %s\n", url.c_str());
         ShellExecuteW(nullptr, L"open", Utf8ToWideStr(url).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
     }
@@ -171,9 +186,320 @@ void ParseRawHttpHeaders(const std::string& raw,
     }
 }
 
-CloudcellHttpResult ExecuteWinHttpRequest(const std::shared_ptr<CloudcellHttpReqState>& req) {
+// PRR: certificate checks (issue #1223, pc_port/docs/pc-tls-our-ca.md).
+// The upstream code turned every certificate check off, for every host. Now:
+//  - prr_tls::kPrrTlsHost (our CC): only a chain that ends at one of our CAs
+//    (prr_tls_pins.h) is accepted, checked before any request data is sent;
+//  - every other host: normal Windows validation;
+//  - a failed check fails the request and is always logged ("[PRR TLS]").
+// WinHTTP can't be given a trust root of its own, so for our host it is told
+// to accept an unknown CA, and the status callback below checks the chain
+// itself at WINHTTP_CALLBACK_STATUS_SENDING_REQUEST: after the TLS handshake,
+// before the request's headers and body go out. A bad chain closes the
+// request handle there, so nothing is sent.
+struct PrrTlsState {
+    bool pinned = false;              // host is our CC: our CA only
+    std::wstring host;
+    bool checked = false;             // our check ran at least once
+    bool ok = true;                   // every check passed
+    bool handle_closed = false;       // the callback closed the request handle
+    std::string reason;               // why the check failed
+    DWORD secure_failure_flags = 0;   // WINHTTP_CALLBACK_STATUS_FLAG_* from Windows' own check
+};
+
+bool PrrIsOurHost(const wchar_t* host) {
+    return _wcsicmp(host, prr_tls::kPrrTlsHost) == 0;
+}
+
+bool PrrIsOurCa(PCCERT_CONTEXT c) {
+    BYTE h[32]{};
+    DWORD n = sizeof(h);
+    if (!CryptHashCertificate2(BCRYPT_SHA256_ALGORITHM, 0, nullptr, c->pbCertEncoded, c->cbCertEncoded, h, &n) ||
+        n != sizeof(h)) {
+        return false;
+    }
+    for (const auto& pin : prr_tls::kPrrCaSha256) {
+        if (std::memcmp(pin, h, sizeof(h)) == 0) return true;
+    }
+    return false;
+}
+
+std::string PrrHex(DWORD v) {
+    char buf[16];
+    std::snprintf(buf, sizeof(buf), "0x%08lx", static_cast<unsigned long>(v));
+    return buf;
+}
+
+// The server's chain for our host: empty if good, else why not.
+std::string PrrCheckServerChain(HINTERNET h_req, const wchar_t* host) {
+    PCCERT_CONTEXT leaf = nullptr;
+    DWORD sz = sizeof(leaf);
+    if (!WinHttpQueryOption(h_req, WINHTTP_OPTION_SERVER_CERT_CONTEXT, &leaf, &sz) || !leaf) {
+        return "no server certificate (error " + std::to_string(GetLastError()) + ")";
+    }
+    std::string bad;
+    PCCERT_CONTEXT ca = nullptr;
+    HCERTSTORE roots = nullptr;
+    HCERTCHAINENGINE engine = nullptr;
+    PCCERT_CHAIN_CONTEXT chain = nullptr;
+    do {
+        // 1. One of our CAs among the certificates the server sent (CC sends
+        //    server-chain.pem: server certificate, then our CA).
+        if (!leaf->hCertStore) { bad = "the server sent no chain"; break; }
+        PCCERT_CONTEXT c = nullptr;
+        while ((c = CertEnumCertificatesInStore(leaf->hCertStore, c)) != nullptr) {
+            if (PrrIsOurCa(c)) { ca = c; break; }  // keeps c's reference; freed below
+        }
+        if (!ca) { bad = "none of our CAs in the server's chain"; break; }
+
+        // 2. That CA is the only root this chain may end at.
+        roots = CertOpenStore(CERT_STORE_PROV_MEMORY, 0, 0, 0, nullptr);
+        if (!roots || !CertAddCertificateContextToStore(roots, ca, CERT_STORE_ADD_ALWAYS, nullptr)) {
+            bad = "can't make the root store (error " + std::to_string(GetLastError()) + ")";
+            break;
+        }
+        CERT_CHAIN_ENGINE_CONFIG ecfg{};
+        ecfg.cbSize = sizeof(ecfg);
+        ecfg.hExclusiveRoot = roots;  // Windows 8 or later
+        if (!CertCreateCertificateChainEngine(&ecfg, &engine)) {
+            bad = "can't make a chain engine with our CA as only root (error " +
+                  std::to_string(GetLastError()) + ")";
+            break;
+        }
+
+        // 3. Chain: signatures, dates, server use. No revocation check (our CA
+        //    publishes none; Android doesn't check either).
+        LPSTR usage[] = {const_cast<LPSTR>(szOID_PKIX_KP_SERVER_AUTH)};
+        CERT_CHAIN_PARA para{};
+        para.cbSize = sizeof(para);
+        para.RequestedUsage.dwType = USAGE_MATCH_TYPE_AND;
+        para.RequestedUsage.Usage.cUsageIdentifier = 1;
+        para.RequestedUsage.Usage.rgpszUsageIdentifier = usage;
+        if (!CertGetCertificateChain(engine, leaf, nullptr, leaf->hCertStore, &para, 0, nullptr, &chain) ||
+            !chain) {
+            bad = "can't build the chain (error " + std::to_string(GetLastError()) + ")";
+            break;
+        }
+        if (chain->TrustStatus.dwErrorStatus != CERT_TRUST_NO_ERROR) {
+            bad = "chain not valid (CERT_TRUST " + PrrHex(chain->TrustStatus.dwErrorStatus) + ")";
+            break;
+        }
+        const CERT_SIMPLE_CHAIN* simple = chain->cChain ? chain->rgpChain[0] : nullptr;
+        if (!simple || simple->cElement < 2 ||
+            !PrrIsOurCa(simple->rgpElement[simple->cElement - 1]->pCertContext)) {
+            bad = "the chain doesn't end at our CA";
+            break;
+        }
+
+        // 4. Host name (and the rest of Windows' TLS server policy).
+        SSL_EXTRA_CERT_CHAIN_POLICY_PARA ssl{};
+        ssl.cbSize = sizeof(ssl);
+        ssl.dwAuthType = AUTHTYPE_SERVER;
+        ssl.pwszServerName = const_cast<wchar_t*>(host);
+        CERT_CHAIN_POLICY_PARA pp{};
+        pp.cbSize = sizeof(pp);
+        pp.pvExtraPolicyPara = &ssl;
+        CERT_CHAIN_POLICY_STATUS ps{};
+        ps.cbSize = sizeof(ps);
+        if (!CertVerifyCertificateChainPolicy(CERT_CHAIN_POLICY_SSL, chain, &pp, &ps)) {
+            bad = "can't check the TLS policy (error " + std::to_string(GetLastError()) + ")";
+        } else if (ps.dwError != 0) {
+            bad = "TLS policy: " + PrrHex(ps.dwError) + " (e.g. wrong host name)";
+        }
+    } while (false);
+    if (chain) CertFreeCertificateChain(chain);
+    if (engine) CertFreeCertificateChainEngine(engine);
+    if (roots) CertCloseStore(roots, 0);
+    if (ca) CertFreeCertificateContext(ca);
+    CertFreeCertificateContext(leaf);
+    return bad;
+}
+
+void CALLBACK PrrTlsCallback(HINTERNET h, DWORD_PTR ctx, DWORD status, LPVOID info, DWORD info_len) {
+    auto* st = reinterpret_cast<PrrTlsState*>(ctx);
+    if (!st) return;
+    if (status == WINHTTP_CALLBACK_STATUS_SECURE_FAILURE) {
+        if (info && info_len >= sizeof(DWORD)) st->secure_failure_flags = *static_cast<DWORD*>(info);
+        return;
+    }
+    if (status != WINHTTP_CALLBACK_STATUS_SENDING_REQUEST || !st->pinned || st->handle_closed) return;
+    // Runs before every send on this handle (retries included): each is checked.
+    st->checked = true;
+    std::string bad = PrrCheckServerChain(h, st->host.c_str());
+    if (!bad.empty()) {
+        st->ok = false;
+        st->reason = bad;
+        st->handle_closed = true;
+        WinHttpCloseHandle(h);  // aborts the send: no headers or body go out
+    }
+}
+
+void PrrLogTlsFailure(const PrrTlsState& st, DWORD err) {
+    std::string host = WideToUtf8Str(st.host);
+    if (st.pinned && !st.ok) {
+        std::fprintf(stderr, "[PRR TLS] %s: refused, not our server: %s. Request not sent.\n",
+                     host.c_str(), st.reason.c_str());
+    } else if (st.pinned && !st.checked) {
+        std::fprintf(stderr, "[PRR TLS] %s: failed before the certificate check (no connection or TLS error %lu). Nothing sent.\n",
+                     host.c_str(), static_cast<unsigned long>(err));
+    } else if (err == ERROR_WINHTTP_SECURE_FAILURE) {
+        std::fprintf(stderr, "[PRR TLS] %s: Windows rejected the certificate (flags %s). Request failed.\n",
+                     host.c_str(), PrrHex(st.secure_failure_flags).c_str());
+    }
+}
+
+// PRR: online safety (issue #1223, S3; pc_port/docs/pc-online-safety.md).
+// Redirects are followed by hand (ExecuteWinHttpRequest below), one request
+// per hop, and the proxy no longer comes from auto-detection (WPAD).
+
+// One hop of a request: what changes from the game's own request.
+struct PrrHop {
+    std::string url;
+    std::string method;
+    bool send_body = true;    // false once a 301/302/303 turned the request into a GET
+    bool cross_host = false;  // another host than the game's: only harmless headers
+};
+
+constexpr int kPrrMaxRedirects = 5;
+
+bool PrrIsRedirect(int s) {
+    return s == 301 || s == 302 || s == 303 || s == 307 || s == 308;
+}
+
+// Headers that may go to another host than the one the game asked for. The
+// game's other headers (session, PRR tokens, cookies) stay with its own host.
+bool PrrHeaderOkCrossHost(const std::string& name) {
+    static const char* const kOk[] = {"range", "if-range", "accept", "accept-encoding",
+                                      "accept-language", "if-none-match", "if-modified-since"};
+    std::string low = ToLowerStr(name);
+    for (const char* k : kOk) {
+        if (low == k) return true;
+    }
+    return false;
+}
+
+std::string PrrHeaderValue(const CloudcellHttpResult& r, const char* lower_name) {
+    for (const auto& kv : r.resp_headers) {
+        if (ToLowerStr(kv.first) == lower_name && !kv.second.empty()) return kv.second.front();
+    }
+    return {};
+}
+
+struct PrrUrlParts {
+    bool ok = false;
+    bool https = false;
+    std::wstring host;  // lower case
+    INTERNET_PORT port = 0;
+    std::wstring path;  // path only, no query
+};
+
+PrrUrlParts PrrCrack(const std::string& url) {
+    PrrUrlParts p;
+    std::wstring w = Utf8ToWideStr(url);
+    URL_COMPONENTS uc{};
+    uc.dwStructSize = sizeof(uc);
+    wchar_t host[256]{};
+    wchar_t path[4096]{};
+    uc.lpszHostName = host;
+    uc.dwHostNameLength = static_cast<DWORD>(std::size(host));
+    uc.lpszUrlPath = path;
+    uc.dwUrlPathLength = static_cast<DWORD>(std::size(path));
+    if (w.empty() || !WinHttpCrackUrl(w.c_str(), static_cast<DWORD>(w.size()), 0, &uc)) return p;
+    if (uc.nScheme != INTERNET_SCHEME_HTTPS && uc.nScheme != INTERNET_SCHEME_HTTP) return p;
+    if (host[0] == L'\0') return p;
+    p.ok = true;
+    p.https = (uc.nScheme == INTERNET_SCHEME_HTTPS);
+    p.host = host;
+    std::transform(p.host.begin(), p.host.end(), p.host.begin(), [](wchar_t c) { return static_cast<wchar_t>(std::towlower(c)); });
+    p.port = uc.nPort;
+    p.path = (path[0] != L'\0') ? std::wstring(path) : L"/";
+    return p;
+}
+
+bool PrrSameOrigin(const PrrUrlParts& a, const PrrUrlParts& b) {
+    return a.https == b.https && a.host == b.host && a.port == b.port;
+}
+
+// The next hop after a redirect from `cur`, or why it isn't followed.
+std::string PrrNextHop(const PrrHop& cur, const PrrUrlParts& origin, int status, const std::string& location,
+                       bool has_body, PrrHop& next) {
+    PrrUrlParts from = PrrCrack(cur.url);
+    if (!from.ok) return "can't read the current URL";
+    // Location may be absolute, scheme-relative (//host/x), absolute-path (/x) or relative (x).
+    std::string scheme = from.https ? "https" : "http";
+    std::string target;
+    std::string low = ToLowerStr(location);
+    if (low.rfind("https://", 0) == 0 || low.rfind("http://", 0) == 0) {
+        target = location;
+    } else if (location.find("://") != std::string::npos) {
+        return "not an http or https address";
+    } else if (location.rfind("//", 0) == 0) {
+        target = scheme + ":" + location;
+    } else {
+        std::string base = scheme + "://" + WideToUtf8Str(from.host) + ":" + std::to_string(from.port);
+        if (location.rfind("/", 0) == 0) {
+            target = base + location;
+        } else {
+            std::string dir = WideToUtf8Str(from.path);
+            dir.erase(dir.rfind('/') + 1);  // the path always starts with '/'
+            target = base + dir + location;
+        }
+    }
+    PrrUrlParts to = PrrCrack(target);
+    if (!to.ok) return "not an http or https address";
+    if (from.https && !to.https) return "https to plain http";
+    if (!to.https && (to.host != from.host || to.port != from.port)) return "plain http to another host";
+
+    next.url = target;
+    next.method = cur.method;
+    next.send_body = cur.send_body;
+    if (status == 303 && cur.method != "HEAD") {
+        next.method = "GET";
+        next.send_body = false;
+    } else if ((status == 301 || status == 302) && cur.method == "POST") {
+        next.method = "GET";  // as WinHTTP, browsers and Android do
+        next.send_body = false;
+    }
+    next.cross_host = !PrrSameOrigin(to, origin);
+    if (next.cross_host && next.send_body && has_body) return "it would send the request body to another host";
+    return {};
+}
+
+// A proxy the player set by hand in Windows (Settings > Network > Proxy,
+// "Use a proxy server") is used. Otherwise WinHTTP's own setting (netsh
+// winhttp; direct unless an admin set one). Never auto-detection (WPAD) or
+// a setup script (PAC).
+HINTERNET PrrOpenSession(const std::wstring& ua) {
+    HINTERNET h = nullptr;
+    WINHTTP_CURRENT_USER_IE_PROXY_CONFIG ie{};
+    if (WinHttpGetIEProxyConfigForCurrentUser(&ie)) {
+        if (ie.lpszProxy && *ie.lpszProxy) {
+            h = WinHttpOpen(ua.c_str(), WINHTTP_ACCESS_TYPE_NAMED_PROXY, ie.lpszProxy,
+                            (ie.lpszProxyBypass && *ie.lpszProxyBypass) ? ie.lpszProxyBypass
+                                                                         : WINHTTP_NO_PROXY_BYPASS,
+                            0);
+        } else if (ie.lpszAutoConfigUrl && *ie.lpszAutoConfigUrl) {
+            static std::atomic<bool> logged{false};
+            if (!logged.exchange(true)) {
+                std::fprintf(stderr, "[PRR NET] Windows has a proxy setup script (PAC); the game doesn't use it "
+                                     "(set the proxy by hand to use one).\n");
+            }
+        }
+        if (ie.lpszProxy) GlobalFree(ie.lpszProxy);
+        if (ie.lpszProxyBypass) GlobalFree(ie.lpszProxyBypass);
+        if (ie.lpszAutoConfigUrl) GlobalFree(ie.lpszAutoConfigUrl);
+    }
+    if (!h) {
+        h = WinHttpOpen(ua.c_str(), WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME,
+                        WINHTTP_NO_PROXY_BYPASS, 0);
+    }
+    return h;
+}
+
+// PRR: was ExecuteWinHttpRequest; now one hop (the URL, method and body of `hop`).
+CloudcellHttpResult PrrExecuteHop(const std::shared_ptr<CloudcellHttpReqState>& req, const PrrHop& hop) {
     CloudcellHttpResult res;
-    std::wstring wurl = Utf8ToWideStr(req->url);
+    std::wstring wurl = Utf8ToWideStr(hop.url);  // PRR: was req->url
     URL_COMPONENTS uc{};
     uc.dwStructSize = sizeof(uc);
     wchar_t host_buf[256]{};
@@ -199,12 +525,8 @@ CloudcellHttpResult ExecuteWinHttpRequest(const std::shared_ptr<CloudcellHttpReq
                          ? ("RealRacing3/" + req->default_app_version + " (Linux; Android 12; SM-S918B)")
                          : req->user_agent;
     std::wstring wua = Utf8ToWideStr(ua);
-    HINTERNET h_sess = WinHttpOpen(wua.c_str(), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-                                   WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-    if (!h_sess) {
-        h_sess = WinHttpOpen(wua.c_str(), WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
-                             WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-    }
+    // PRR: no WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY (it runs WPAD); see PrrOpenSession.
+    HINTERNET h_sess = PrrOpenSession(wua);
     if (!h_sess) return res;
 
     int t_ms = std::clamp(req->timeout_ms, 5000, 60000);
@@ -223,7 +545,7 @@ CloudcellHttpResult ExecuteWinHttpRequest(const std::shared_ptr<CloudcellHttpReq
         return res;
     }
 
-    std::wstring wmethod = Utf8ToWideStr(req->method.empty() ? "GET" : req->method);
+    std::wstring wmethod = Utf8ToWideStr(hop.method);  // PRR: was req->method (or GET)
     HINTERNET h_req = WinHttpOpenRequest(h_conn, wmethod.c_str(), full_path.c_str(), nullptr,
                                          WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
                                          is_https ? WINHTTP_FLAG_SECURE : 0);
@@ -233,38 +555,76 @@ CloudcellHttpResult ExecuteWinHttpRequest(const std::shared_ptr<CloudcellHttpReq
         return res;
     }
 
-    // Match Android CloudcellTrustManager + ALLOW_ALL_HOSTNAME_VERIFIER (required for private servers
-    // such as Project Resurrection's servers.devel60.net:62002 which uses a self-signed certificate).
+    // PRR: certificates are checked again (issue #1223). Upstream ignored every
+    // certificate error for every host. Our CC (servers.devel60.net) has a
+    // certificate from our own CA, which Windows doesn't know: for it only,
+    // Windows is told to accept an unknown CA and PrrTlsCallback checks the
+    // chain against our CA before anything is sent. Every other host: normal
+    // Windows validation, no flags.
+    PrrTlsState tls;
+    tls.host = host_buf;
+    tls.pinned = is_https && PrrIsOurHost(host_buf);
     if (is_https) {
-        DWORD sec_flags = SECURITY_FLAG_IGNORE_UNKNOWN_CA |
-                          SECURITY_FLAG_IGNORE_CERT_CN_INVALID |
-                          SECURITY_FLAG_IGNORE_CERT_DATE_INVALID |
-                          SECURITY_FLAG_IGNORE_CERT_WRONG_USAGE;
-        WinHttpSetOption(h_req, WINHTTP_OPTION_SECURITY_FLAGS, &sec_flags, sizeof(sec_flags));
+        DWORD_PTR ctx = reinterpret_cast<DWORD_PTR>(&tls);
+        bool hooked =
+            WinHttpSetOption(h_req, WINHTTP_OPTION_CONTEXT_VALUE, &ctx, sizeof(ctx)) &&
+            WinHttpSetStatusCallback(h_req, PrrTlsCallback,
+                                     WINHTTP_CALLBACK_FLAG_SEND_REQUEST | WINHTTP_CALLBACK_FLAG_SECURE_FAILURE,
+                                     0) != WINHTTP_INVALID_STATUS_CALLBACK;
+        bool flags_ok = true;
+        if (tls.pinned) {
+            DWORD sec_flags = SECURITY_FLAG_IGNORE_UNKNOWN_CA;
+            flags_ok = WinHttpSetOption(h_req, WINHTTP_OPTION_SECURITY_FLAGS, &sec_flags, sizeof(sec_flags));
+        }
+        if (tls.pinned && (!hooked || !flags_ok)) {
+            // Without the callback our CA can't be checked: never send unchecked.
+            std::fprintf(stderr, "[PRR TLS] %s: can't set up the certificate check (error %lu). Request dropped.\n",
+                         WideToUtf8Str(tls.host).c_str(), static_cast<unsigned long>(GetLastError()));
+            WinHttpCloseHandle(h_req);
+            WinHttpCloseHandle(h_conn);
+            WinHttpCloseHandle(h_sess);
+            return res;
+        }
     }
-    DWORD redir = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
-    WinHttpSetOption(h_req, WINHTTP_OPTION_REDIRECT_POLICY, &redir, sizeof(redir));
+    // PRR: WinHTTP follows no redirect, for any host. ExecuteWinHttpRequest
+    // follows the safe ones itself, each as a new hop with the checks above
+    // (issue #1223, S3; the TLS fix had this for our host only).
+    DWORD redir = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+    if (!WinHttpSetOption(h_req, WINHTTP_OPTION_REDIRECT_POLICY, &redir, sizeof(redir))) {
+        // PRR: never send with WinHTTP's default policy (it follows redirects).
+        std::fprintf(stderr, "[PRR NET] %s: can't turn off WinHTTP's redirects (error %lu). Request dropped.\n",
+                     WideToUtf8Str(tls.host).c_str(), static_cast<unsigned long>(GetLastError()));
+        WinHttpCloseHandle(h_req);
+        WinHttpCloseHandle(h_conn);
+        WinHttpCloseHandle(h_sess);
+        return res;
+    }
 
+    const bool send_body = hop.send_body && !req->body.empty();  // PRR: no body after POST -> GET
     bool has_ct = false;
     std::wstring hdr_block;
     for (const auto& [k, v] : req->headers) {
+        if (hop.cross_host && !PrrHeaderOkCrossHost(k)) continue;  // PRR: game's headers stay with its host
         if (ToLowerStr(k) == "content-type") has_ct = true;
         if (ToLowerStr(k) == "user-agent") continue;
         hdr_block += Utf8ToWideStr(k + ": " + v + "\r\n");
     }
-    if (!req->body.empty() && req->add_default_headers && !has_ct) {
+    if (send_body && req->add_default_headers && !has_ct) {  // PRR: was !req->body.empty()
         hdr_block += L"Content-Type: application/x-www-form-urlencoded\r\n";
     }
 
-    const void* body_ptr = req->body.empty() ? WINHTTP_NO_REQUEST_DATA : req->body.data();
-    const DWORD body_len = static_cast<DWORD>(req->body.size());
+    const void* body_ptr = send_body ? req->body.data() : WINHTTP_NO_REQUEST_DATA;  // PRR: send_body
+    const DWORD body_len = send_body ? static_cast<DWORD>(req->body.size()) : 0;    // PRR: send_body
     BOOL ok = WinHttpSendRequest(h_req,
                                  hdr_block.empty() ? WINHTTP_NO_ADDITIONAL_HEADERS : hdr_block.c_str(),
                                  hdr_block.empty() ? 0 : static_cast<DWORD>(-1L),
                                  const_cast<void*>(body_ptr), body_len, body_len, 0);
     if (ok) ok = WinHttpReceiveResponse(h_req, nullptr);
-    if (!ok || req->closed.load(std::memory_order_acquire)) {
-        WinHttpCloseHandle(h_req);
+    // PRR: for our host, a response counts only if our check ran and passed.
+    const bool tls_refused = tls.pinned && (!tls.checked || !tls.ok);
+    if (!ok || tls_refused) PrrLogTlsFailure(tls, ok ? 0 : GetLastError());
+    if (!ok || tls_refused || req->closed.load(std::memory_order_acquire)) {
+        if (!tls.handle_closed) WinHttpCloseHandle(h_req);  // PRR: the callback may have closed it
         WinHttpCloseHandle(h_conn);
         WinHttpCloseHandle(h_sess);
         return res;
@@ -288,8 +648,11 @@ CloudcellHttpResult ExecuteWinHttpRequest(const std::shared_ptr<CloudcellHttpReq
         }
     }
 
+    // PRR: a redirect's body is not read (nothing uses it, and one that never
+    // ends would hold the request until its timeout).
+    const bool skip_body = PrrIsRedirect(res.http_status) && !PrrHeaderValue(res, "location").empty();
     std::vector<uint8_t> chunk(65536);
-    while (!req->closed.load(std::memory_order_acquire)) {
+    while (!skip_body && !req->closed.load(std::memory_order_acquire)) {  // PRR: skip_body
         DWORD avail = 0;
         if (!WinHttpQueryDataAvailable(h_req, &avail) || avail == 0) break;
         DWORD to_read = std::min<DWORD>(avail, static_cast<DWORD>(chunk.size()));
@@ -301,6 +664,7 @@ CloudcellHttpResult ExecuteWinHttpRequest(const std::shared_ptr<CloudcellHttpReq
     if (res.content_length == 0 && !res.resp_body.empty()) {
         res.content_length = static_cast<int>(res.resp_body.size());
     }
+    if (skip_body) res.content_length = 0;  // PRR: the body wasn't read
 
     WinHttpCloseHandle(h_req);
     WinHttpCloseHandle(h_conn);
@@ -308,10 +672,60 @@ CloudcellHttpResult ExecuteWinHttpRequest(const std::shared_ptr<CloudcellHttpReq
     return res;
 }
 
+// PRR: redirects (issue #1223, S3; pc_port/docs/pc-online-safety.md).
+// Upstream let WinHTTP follow every redirect (REDIRECT_POLICY_ALWAYS): to any
+// host, from https down to plain http, with the game's headers and body.
+// Now WinHTTP follows none, and this loop follows a redirect only if:
+//  - it is not https -> http, and plain http stays on the same host and port;
+//  - to another host than the game's: no body (a 301/302/303 turns POST into
+//    GET; a 307/308 that would resend a body is not followed), and only the
+//    headers in PrrHeaderOkCrossHost (Range and the like);
+//  - at most kPrrMaxRedirects hops.
+// Every hop is a new request through PrrExecuteHop, so it gets the same
+// certificate checks as the first: our CA for servers.devel60.net, Windows'
+// store for every other host. A redirect not followed goes to the game as
+// the response (as the TLS fix already did for our host), and is logged.
+// Needed: asset downloads go rr3bigboobies.devel60.net -> 302 ->
+// rr3-assets.devel60.net (https to https, another host, GET).
+CloudcellHttpResult ExecuteWinHttpRequest(const std::shared_ptr<CloudcellHttpReqState>& req) {
+    PrrHop hop;
+    hop.url = req->url;
+    hop.method = req->method.empty() ? "GET" : req->method;
+    const PrrUrlParts origin = PrrCrack(req->url);
+    for (int n = 0;; ++n) {
+        CloudcellHttpResult res = PrrExecuteHop(req, hop);
+        if (!res.network_ok || !PrrIsRedirect(res.http_status) || req->closed.load(std::memory_order_acquire)) {
+            return res;
+        }
+        const std::string location = PrrHeaderValue(res, "location");
+        if (location.empty()) return res;
+        PrrHop next;
+        std::string why = (n >= kPrrMaxRedirects)
+                              ? "more than " + std::to_string(kPrrMaxRedirects) + " redirects"
+                              : PrrNextHop(hop, origin, res.http_status, location, !req->body.empty(), next);
+        if (!why.empty()) {
+            // Only the host is logged: a redirect address can carry a token.
+            PrrUrlParts from = PrrCrack(hop.url);
+            PrrUrlParts to = PrrCrack(next.url.empty() ? location : next.url);
+            std::fprintf(stderr, "[PRR NET] %s: redirect %d to %s not followed: %s.\n",
+                         WideToUtf8Str(from.host).c_str(), res.http_status,
+                         to.ok ? WideToUtf8Str(to.host).c_str() : "(unreadable address)", why.c_str());
+            return res;
+        }
+        if (IsVerboseLogging()) {
+            std::fprintf(stdout, "[ONLINE] redirect %d -> %s (%s%s)\n", res.http_status,
+                         WideToUtf8Str(PrrCrack(next.url).host).c_str(), next.method.c_str(),
+                         next.cross_host ? ", other host" : "");
+        }
+        hop = std::move(next);
+    }
+}
+
 } // namespace
 
 void RegisterOfflineStubs(ElfLoader& loader, FakeJvm& jvm, FiremintRuntime& firemint, const PcConfig& cfg) {
     const bool online = cfg.online_mode;
+    g_prr_online = online;  // PRR: gates OpenBrowserUrlIfHttp
     const std::string device_uid = LoadOrCreateOnlineDeviceUid(cfg);
 
     // Native C++ Nimble bridge exports imported by libRealRacing3.so

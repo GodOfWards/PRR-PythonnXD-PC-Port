@@ -4,6 +4,7 @@
 #include "elf_loader.h"
 #include "gles_bridge.h"
 #include "input_pc.h"
+#include "port_folder_marker.h"  // PRR: Clear data marker (V4)
 #include "jni_env.h"
 #include "updater.h"
 #include "vfs.h"
@@ -671,9 +672,13 @@ void TestConfigQualityVerboseAndDistTools() {
             CHECK(prr_st.has_libs && prr_st.is_project_resurrection && !prr_st.has_depot && prr_st.CanLaunch());
 
             // ClearPortRuntimeFolders deletes top-level work_bins and userdata cleanly
+            // PRR: new signature (V4): a guard and a backup folder; Extract marked work_bins.
             fs::create_directories(fs::path(prr_cfg.userdata_dir) / "doc", ec);
+            CHECK(HasPortFolderMarker(tmp / "prr_work" / "work_bins"));
+            ClearDataGuard cguard;
+            cguard.data_dir = prr_cfg.readonly_files_dir;
             std::string cmsg;
-            CHECK(ClearPortRuntimeFolders(prr_cfg.userdata_dir, prr_cfg.work_bins_dir, prr_cfg.readonly_files_dir, cmsg));
+            CHECK(ClearPortRuntimeFolders(prr_cfg.userdata_dir, prr_cfg.work_bins_dir, cguard, tmp, cmsg));
             CHECK(!fs::exists(prr_cfg.userdata_dir, ec));
             CHECK(!fs::exists(tmp / "prr_work" / "work_bins", ec));
 
@@ -685,7 +690,7 @@ void TestConfigQualityVerboseAndDistTools() {
             CHECK(pid_prr == "Project-Resurrection");
             CHECK(vcfg.active_version == "Project-Resurrection");
             CHECK(vcfg.apk_path == prr_apk.string());
-            CHECK(vcfg.online_mode);
+            CHECK(!vcfg.online_mode);  // PRR (issue #1223, S1): Extract never turns it on; the launcher asks
             CHECK(vcfg.readonly_files_dir.empty());
             CHECK(fs::is_regular_file(ver_base / "versions" / "Project-Resurrection" / "work_bins" / "lib" / "arm64-v8a" / "libRealRacing3.so", ec));
             fs::create_directories(fs::path(vcfg.userdata_dir) / "doc", ec);
@@ -721,7 +726,7 @@ void TestConfigQualityVerboseAndDistTools() {
                 CHECK(vcfg.active_version == "Project-Resurrection");
                 CHECK(vcfg.apk_path == prr_apk.string());
                 CHECK(vcfg.readonly_files_dir.empty());
-                CHECK(vcfg.online_mode);
+                CHECK(!vcfg.online_mode);  // PRR: S1, saved off by Extract
                 CHECK(fs::is_regular_file(fs::path(vcfg.userdata_dir) / "doc" / "prr.dat", ec));
 
                 // Switch back to RR3-v14.0.1 and verify its APK and data folder are restored.
@@ -747,7 +752,8 @@ void TestConfigQualityVerboseAndDistTools() {
                 CHECK(fs::is_regular_file(ver_base / "versions" / "My-PRR-Snapshot" / "work_bins" / "lib" / "arm64-v8a" / "libRealRacing3.so", ec));
 
                 // Delete RR3-v14.0.1 while keeping PRR intact.
-                CHECK(DeleteVersionProfile(ver_base, "RR3-v14.0.1", {}, vmsg));
+                // PRR (issue #1223, V4): Delete takes a guard and a backup folder.
+                CHECK(DeleteVersionProfile(ver_base, "RR3-v14.0.1", ClearDataGuard{}, tmp, vmsg));
                 CHECK(!fs::exists(ver_base / "versions" / "RR3-v14.0.1", ec));
                 CHECK(fs::is_regular_file(ver_base / "versions" / "Project-Resurrection" / "userdata" / "doc" / "prr.dat", ec));
             }
@@ -801,16 +807,22 @@ void TestConfigQualityVerboseAndDistTools() {
             leg.readonly_files_dir = R"(C:\data\legacy\files)";
             leg.online_mode = false;
             CHECK(SaveVersionProfileMeta(snap_base, "", leg));
+            // PRR (issue #1223, S4): the legacy profile.ini is kept out of userdata (game-writable).
+            CHECK(fs::is_regular_file(snap_base / "profile.ini", ec));
+            CHECK(!fs::exists(snap_base / "userdata" / "profile.ini", ec));
 
             CHECK(LoadVersionProfileMeta(snap_base, "7.6.0-Clean", sc));
             CHECK(sc.apk_path == R"(C:\apks\rr3_760.apk)");
             CHECK(sc.readonly_files_dir == R"(C:\data\760\files)");
             CHECK(!sc.online_mode);
 
-            CHECK(LoadVersionProfileMeta(snap_base, "PRR-Fresh", sc));
+            // PRR (issue #1223, S1): profile.ini's online_mode=true is reported, never applied.
+            bool wants_online = false;
+            CHECK(LoadVersionProfileMeta(snap_base, "PRR-Fresh", sc, &wants_online));
             CHECK(sc.apk_path == R"(C:\apks\prr.apk)");
             CHECK(sc.readonly_files_dir.empty());
-            CHECK(sc.online_mode);
+            CHECK(!sc.online_mode);
+            CHECK(wants_online);
 
             CHECK(LoadVersionProfileMeta(snap_base, "", sc));
             CHECK(sc.active_version.empty());
@@ -864,7 +876,7 @@ void TestConfigQualityVerboseAndDistTools() {
             CHECK(sec_in.HasAnyKeyboardDriveInput());
         }
 
-        // Verify EnsureDepotOverlayConsistent clears stale mismatched userdata/.depot cache while keeping doc/ saves
+        // Verify EnsureDepotOverlayConsistent clears userdata/.depot only when the data folder changes, keeping doc/ saves
         {
             const fs::path ro_v7 = tmp / "ro_v7";
             const fs::path ud_ov = tmp / "ud_ov";
@@ -880,10 +892,33 @@ void TestConfigQualityVerboseAndDistTools() {
             write_cache(ro_v7 / ".depot" / "asset_list_base.txtCache.txt", "5452");
             write_cache(ud_ov / ".depot" / "asset_list_base.txtCache.txt", "140100");
             { std::ofstream sv(ud_ov / "doc" / "character.2.dat"); sv << "KEEP"; }
+            { std::ofstream dl(ud_ov / ".depot" / "downloaded.dat"); dl << "DL"; }
+            // PRR: V5 (issue #1223). The game rewrites the cache list in userdata/.depot with its own
+            // build id; that alone must never clear the downloads. First run: stamp only.
             std::string dmsg;
-            CHECK(EnsureDepotOverlayConsistent(ro_v7, ud_ov, dmsg));
+            bool cleared = true;
+            CHECK(EnsureDepotOverlayConsistent(ro_v7, ud_ov, dmsg, &cleared));
+            CHECK(!cleared);
+            CHECK(fs::is_regular_file(ud_ov / ".depot" / ".prr_depot_stamp.txt", ec));
+            CHECK(fs::is_regular_file(ud_ov / ".depot" / "downloaded.dat", ec));
+            // Next starts with the same data: still kept.
+            CHECK(EnsureDepotOverlayConsistent(ro_v7, ud_ov, dmsg, &cleared));
+            CHECK(!cleared);
+            CHECK(fs::is_regular_file(ud_ov / ".depot" / "asset_list_base.txtCache.txt", ec));
+            CHECK(fs::is_regular_file(ud_ov / ".depot" / "downloaded.dat", ec));
+            // Other data (another build id) picked: cleared, saves kept.
+            write_cache(ro_v7 / ".depot" / "asset_list_base.txtCache.txt", "7469");
+            CHECK(EnsureDepotOverlayConsistent(ro_v7, ud_ov, dmsg, &cleared));
+            CHECK(cleared);
             CHECK(!fs::exists(ud_ov / ".depot" / "asset_list_base.txtCache.txt", ec));
+            CHECK(!fs::exists(ud_ov / ".depot" / "downloaded.dat", ec));
+            CHECK(fs::is_regular_file(ud_ov / ".depot" / ".prr_depot_stamp.txt", ec));
             CHECK(fs::is_regular_file(ud_ov / "doc" / "character.2.dat", ec));
+            // No .depot in the data folder: userdata/.depot is never cleared.
+            { std::ofstream dl(ud_ov / ".depot" / "downloaded.dat"); dl << "DL"; }
+            CHECK(EnsureDepotOverlayConsistent(tmp / "no_such_data", ud_ov, dmsg, &cleared));
+            CHECK(!cleared);
+            CHECK(fs::is_regular_file(ud_ov / ".depot" / "downloaded.dat", ec));
         }
 
         // Verify 32-bit ARMv7 APK extraction + status detection when v3.6.0 APK is present locally
@@ -904,6 +939,23 @@ void TestConfigQualityVerboseAndDistTools() {
             GameDataStatus st32 = CheckGameDataStatus(c32);
             CHECK(st32.CanLaunch() && st32.is_arm32);
             CHECK(st32.summary.find("32-bit") != std::string::npos);
+
+            // PRR (issue #1223, V4): the work_bins root is marked (not lib\armeabi-v7a), and
+            // Extract's deletes of the ABI folders are refused when a folder holds a file of
+            // the player's: nothing is deleted.
+            const fs::path v32 = base32 / "versions" / prof_id;
+            CHECK(fs::is_regular_file(v32 / "work_bins" / ".prr-port-folder", ec));
+            CHECK(!fs::exists(v32 / "work_bins" / "lib" / "armeabi-v7a" / ".prr-port-folder", ec));
+            { std::ofstream mine(v32 / "work_bins" / "lib" / "armeabi-v7a" / "notes.txt"); mine << "mine"; }
+            PcConfig c32b = c32;
+            std::string prof_b, emsg_b;
+            CHECK(!ExtractApkToVersionProfile(apk360, base32, c32b, prof_b, emsg_b));
+            CHECK(emsg_b.find("Refused") != std::string::npos);
+            CHECK(fs::is_regular_file(v32 / "work_bins" / "lib" / "armeabi-v7a" / "notes.txt", ec));
+            CHECK(fs::is_regular_file(v32 / "work_bins" / "lib" / "armeabi-v7a" / "libRealRacing3.so", ec));
+            fs::remove(v32 / "work_bins" / "lib" / "armeabi-v7a" / "notes.txt", ec);
+            // Clean again: the same extraction goes through.
+            CHECK(ExtractApkToVersionProfile(apk360, base32, c32b, prof_b, emsg_b));
         }
     }
 

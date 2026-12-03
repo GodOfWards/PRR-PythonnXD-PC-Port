@@ -1,0 +1,90 @@
+{
+ "schema": 1,
+ "_comment": "PRR: new file (Project Resurrection, 2026-11-30, issue #1223). Pins for third_party/; fetch and check with fetch_deps.py. Pins chosen 2026-11-30, the newest release or commit before the port started (2026-11-27); the upstream author's exact versions are not recorded anywhere.",
+ "dependencies": [
+  {
+   "name": "dynarmic",
+   "kind": "git",
+   "url": "https://github.com/azahar-emu/dynarmic.git",
+   "version": "master a466015 (2026-09-26)",
+   "commit": "a46601580d5512d324104f985b5f0209dc980ddc",
+   "submodules": true,
+   "dest": "dynarmic",
+   "tree_sha256": "ce4189ee6c2e1a0af72f5c5059803ef5bc62e48499485968aa0d32022c39b586",
+   "license": "0BSD; externals: biscuit MIT, catch BSL-1.0, fmt MIT, mcl MIT, oaknut MIT, robin-map MIT, xbyak BSD-3-Clause, zycore MIT, zydis MIT"
+  },
+  {
+   "name": "boost",
+   "kind": "git",
+   "url": "https://github.com/azahar-emu/ext-boost.git",
+   "version": "master 6a85c31 (Boost 1.90.0, 2026-03-27)",
+   "commit": "6a85c3100499e886e11c87a5c2109eedacea0a61",
+   "submodules": false,
+   "dest": "boost",
+   "tree_sha256": "e47d90172cdfeac4ceb18d87b7441c1d0c5cc7e0ff6a855ae1cf7e999903cf09",
+   "license": "BSL-1.0"
+  },
+  {
+   "name": "zlib",
+   "kind": "archive",
+   "url": "https://github.com/madler/zlib/releases/download/v1.4/zlib-1.4.tar.gz",
+   "version": "1.4 (2026-11-04)",
+   "sha256": "02dd159783677a749c04adbdd02b55b8a2bcc7e054f51b76b549199a916ad584",
+   "strip": "zlib-1.4",
+   "dest": "zlib",
+   "license": "Zlib"
+  },
+  {
+   "name": "SDL2",
+   "kind": "archive",
+   "url": "https://github.com/libsdl-org/SDL/releases/download/release-2.32.10/SDL2-devel-2.32.10-VC.zip",
+   "version": "2.32.10 (git 5d24957)",
+   "sha256": "af347939395a58b365846aaea27391e69f9ec9d4dd650d6ac40802159b418a6e",
+   "strip": "SDL2-2.32.10",
+   "dest": "SDL2",
+   "files": {
+    "lib/x64/SDL2.dll": "b37740a72a7a9706216df9f0134894bb7a850b356fd149398c67d874cbcfacb4",
+    "lib/x64/SDL2.lib": "361cceac30f75ee01e1aeeff5ce31a66b38eca037d03305d1202dd5b1d9355f0"
+   },
+   "license": "Zlib"
+  },
+  {
+   "name": "angle",
+   "kind": "archive",
+   "url": "https://github.com/mmozeiko/build-angle/releases/download/2026-11-22/angle-x64-2026-11-22.zip",
+   "version": "build-angle 2026-11-22 (ANGLE b7a90a6)",
+   "sha256": "012d0f3fa2970a57acca967809d2c1962893ff4034a54561bde50b36b3ce4c02",
+   "strip": "",
+   "dest": "angle",
+   "files": {
+    "angle-x64/bin/libEGL.dll": "6696620c4b3e11191c01bed9e47dd8a9f0f98665540dae0e6af5338ff0e0bdda",
+    "angle-x64/bin/libGLESv2.dll": "0a408d350990821376cc34fefa1044790e4e6d1c4fc30d5b620dff3fd16069ad",
+    "angle-x64/bin/d3dcompiler_47.dll": "d28d341306db9067c779d2cfe5865c3840e3a863efa47a2e0b0d4a1b906f6158",
+    "angle-x64/lib/libEGL.dll.lib": "d7968cb62098ff3798aaf2044484a9e4c502a9cd39bcfd7558811e2c4eda6f01",
+    "angle-x64/lib/libGLESv2.dll.lib": "faa7e937e037d5aeb75fda28e0ecd14f8afcaac54e1e1c13417fe4600be1ae85"
+   },
+   "license": "ANGLE BSD-3-Clause; d3dcompiler_47.dll is Microsoft's (Windows SDK redistributable)"
+  },
+  {
+   "name": "single_header",
+   "kind": "files",
+   "version": "rg-etc1 701f354 (2013-05-16) + stb 6b5799b (stb_image v2.34, 2026-11-19)",
+   "dest": "single_header",
+   "files": {
+    "rg_etc1.h": {
+     "url": "https://raw.githubusercontent.com/richgel999/rg-etc1/701f354e19f69f2b7f79cc5c6fdde870467f01bb/rg_etc1.h",
+     "sha256": "7a16b89b9fcd1b2be74e770d18493db43bf47c590bbddad379aba4757bda0585"
+    },
+    "rg_etc1.cpp": {
+     "url": "https://raw.githubusercontent.com/richgel999/rg-etc1/701f354e19f69f2b7f79cc5c6fdde870467f01bb/rg_etc1.cpp",
+     "sha256": "9a6a117d18b9b590434e125f12438b997464a04ab6b3668a9001a8bfaf8bb2b0"
+    },
+    "stb_image.h": {
+     "url": "https://raw.githubusercontent.com/nothings/stb/6b5799bae8a1fe3792691ef4b72ae26434c3e799/stb_image.h",
+     "sha256": "dfc2aadda6295f67f677587773f25e5bf8c8ad427ed0db7c518525c91e72e020"
+    }
+   },
+   "license": "rg_etc1: Zlib (text at the end of rg_etc1.h); stb_image.h: MIT or public domain (Unlicense), your choice"
+  }
+ ]
+}

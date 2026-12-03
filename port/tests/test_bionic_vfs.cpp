@@ -502,6 +502,312 @@ void TestOnlineWinsockLoopbackAndOfflineBlock() {
     std::printf("  [PASS] test_online_winsock_loopback_and_offline_block\n");
 }
 
+// PRR: S4/V9 (issue #1223, pc_port/docs/pc-file-access.md). Guest reads stay
+// in userdata/ and the data folder; UNC, \\?\, drive letters, streams, DOS
+// device names and '..' escapes are refused before any host call, and the
+// shims report them as a missing file (ENOENT).
+void TestVfsReadConfinement() {
+    auto tmp_ud = std::filesystem::temp_directory_path() / "rr3_test_conf_ud";
+    auto tmp_ro = std::filesystem::temp_directory_path() / "rr3_test_conf_ro";
+    std::filesystem::remove_all(tmp_ud);
+    std::filesystem::remove_all(tmp_ro);
+    std::filesystem::create_directories(tmp_ro / ".depot" / "gui_assets" / "960x640");
+    std::filesystem::create_directories(tmp_ro / "doc");
+    { std::ofstream f(tmp_ro / "doc" / "console.txt"); f << "ok"; }
+    { std::ofstream f(tmp_ro / ".depot" / "gui_assets" / "960x640" / "a.atlas"); f << "ok"; }
+    // A file next to the data folder, i.e. one level above it: never readable.
+    { std::ofstream f(tmp_ro.parent_path() / "rr3_test_conf_secret.txt"); f << "secret"; }
+
+    LayeredVfs vfs;
+    vfs.Initialize(tmp_ro, tmp_ud);
+
+    // Allowed: the two roots, /proc/cpuinfo, '..' that stays inside a root.
+    CHECK(std::filesystem::exists(vfs.ResolveRead("/storage/rr3/doc/console.txt")));
+    CHECK(std::filesystem::exists(vfs.ResolveRead("doc/console.txt")));
+    CHECK(std::filesystem::exists(vfs.ResolveRead("/storage/rr3/.depot/../doc/console.txt")));
+    CHECK(std::filesystem::exists(vfs.ResolveRead("/storage/rr3/.depot/gui_assets/960x640/a.atlas")));
+    CHECK(std::filesystem::exists(vfs.ResolveRead("/proc/cpuinfo")));
+    CHECK(!vfs.ResolveRead("/storage/rr3/doc/not_there_yet.dat").empty());  // overlay default kept
+    CHECK(vfs.ResolveReadDirs("/storage/rr3/doc").size() >= 1);
+
+    const char* refused[] = {
+        "/storage/rr3/../../../../Windows/win.ini",
+        "/storage/rr3/../rr3_test_conf_secret.txt",
+        "doc/../../rr3_test_conf_secret.txt",
+        "../rr3_test_conf_secret.txt",
+        "/storage/rr3_cache/../../x",
+        "/storage/rr3/.depot/gui_assets/960x640/../../../../../x",
+        "/storage/rr3/C:/Windows/win.ini",
+        "C:/Windows/win.ini",
+        R"(C:\Windows\win.ini)",
+        "C:win.ini",
+        R"(\\server\share\x)",
+        "//server/share/x",
+        R"(/\server\share\x)",
+        R"(\\?\C:\Windows\win.ini)",
+        R"(\\.\COM1)",
+        R"(\??\C:\Windows\win.ini)",
+        "/storage/rr3/doc/console.txt:hidden",
+        "/storage/rr3/doc/console.txt::$DATA",
+        "/storage/rr3/doc/CON",
+        "/storage/rr3/nul.txt",
+        "doc/COM1.dat",
+        "/storage/rr3/LPT9",
+        "/storage/rr3/doc/aux .txt",
+        "/system/fonts/Roboto.ttf",
+        "/proc/self/maps",
+        "/etc/hosts",
+        "",
+    };
+    for (const char* r : refused) {
+        CHECK(vfs.ResolveRead(r).empty());
+        CHECK(vfs.ResolveReadDirs(r).empty());
+    }
+    const std::string ctrl = std::string("/storage/rr3/doc/a") + '\n' + "b";
+    CHECK(vfs.ResolveRead(ctrl).empty());
+    // Directory listings outside the roots (upstream listed any host folder).
+    CHECK(vfs.ResolveReadDirs("/storage/rr3/..").empty());
+    CHECK(vfs.ResolveReadDirs("C:/Windows").empty());
+    CHECK(vfs.ResolveReadDirs("/Windows").empty());
+    // Writes: UNC refused before weakly_canonical can touch the network.
+    CHECK(vfs.ResolveWrite(R"(\\server\share\x)").empty());
+    CHECK(vfs.ResolveWrite("//server/share/x").empty());
+    CHECK(vfs.ResolveWrite("/storage/rr3/doc/save.dat:x").empty());
+    CHECK(vfs.ResolveWrite("/storage/rr3/doc/NUL").empty());
+    CHECK(!vfs.ResolveWrite("/storage/rr3/doc/save.dat").empty());
+    // Look-alikes that are not DOS devices stay allowed.
+    CHECK(!vfs.ResolveRead("/storage/rr3/doc/COM10").empty());
+    CHECK(!vfs.ResolveRead("/storage/rr3/doc/console").empty());
+
+    // Shims: a refused read is ENOENT, a refused write EACCES.
+    CpuRuntime cpu;
+    ElfLoader loader(cpu);
+    BionicRuntime bionic(cpu, loader, vfs);
+    bionic.RegisterAll();
+    const uint64_t errno_stub = loader.FindHostSymbol("__errno");
+    const uint64_t fopen_stub = loader.FindHostSymbol("fopen");
+    const uint64_t open_stub = loader.FindHostSymbol("open");
+    const uint64_t stat_stub = loader.FindHostSymbol("stat");
+    const uint64_t access_stub = loader.FindHostSymbol("access");
+    const uint64_t opendir_stub = loader.FindHostSymbol("opendir");
+    const uint64_t gzopen_stub = loader.FindHostSymbol("gzopen");
+    CHECK(errno_stub && fopen_stub && open_stub && stat_stub && access_stub && opendir_stub && gzopen_stub);
+    auto guest_errno = [&]() {
+        return *reinterpret_cast<int*>(cpu.CallGuest(errno_stub, {}));
+    };
+    auto U = [](const void* ptr) { return reinterpret_cast<uint64_t>(ptr); };
+    const char* unc = R"(\\server\share\x)";
+    const char* rd = "rb";
+    const char* wr = "wb";
+
+    *reinterpret_cast<int*>(cpu.CallGuest(errno_stub, {})) = 0;
+    CHECK(cpu.CallGuest(fopen_stub, {U(unc), U(rd)}) == 0);
+    CHECK(guest_errno() == 2);
+    CHECK(cpu.CallGuest(fopen_stub, {U(unc), U(wr)}) == 0);
+    CHECK(guest_errno() == 13);
+    CHECK(static_cast<int>(cpu.CallGuest(open_stub, {U(unc), 0})) == -1);  // O_RDONLY
+    CHECK(guest_errno() == 2);
+    CHECK(static_cast<int>(cpu.CallGuest(open_stub, {U(unc), 01101})) == -1);  // O_WRONLY|O_CREAT|O_TRUNC
+    CHECK(guest_errno() == 13);
+    BionicStat64 st{};
+    CHECK(static_cast<int>(cpu.CallGuest(stat_stub, {U(unc), U(&st)})) == -1);
+    CHECK(guest_errno() == 2);
+    CHECK(static_cast<int>(cpu.CallGuest(access_stub, {U(unc), 0})) == -1);
+    CHECK(guest_errno() == 2);
+    CHECK(cpu.CallGuest(opendir_stub, {U("C:/Windows")}) == 0);
+    CHECK(guest_errno() == 2);
+    CHECK(cpu.CallGuest(gzopen_stub, {U(unc), U(rd)}) == 0);
+    CHECK(guest_errno() == 2);
+    CHECK(cpu.CallGuest(gzopen_stub, {U(unc), U(wr)}) == 0);
+    CHECK(guest_errno() == 13);
+    // An allowed read still opens.
+    const char* ok_path = "/storage/rr3/doc/console.txt";
+    const uint64_t fp = cpu.CallGuest(fopen_stub, {U(ok_path), U(rd)});
+    CHECK(fp != 0);
+    std::fclose(reinterpret_cast<FILE*>(fp));
+
+    std::filesystem::remove_all(tmp_ud);
+    std::filesystem::remove_all(tmp_ro);
+    std::filesystem::remove(tmp_ro.parent_path() / "rr3_test_conf_secret.txt");
+    std::printf("  [PASS] test_vfs_read_confinement\n");
+}
+
+// PRR (Project Resurrection, 2026-12-01, issue #1223): bionic fortify checks
+// (S6/V9, pc_port/docs/pc-bounds-checks.md). A hook replaces abort() so each
+// failure can be seen; the shim then returns without doing the operation.
+int g_fortify_hits = 0;
+std::string g_fortify_last;
+void CountFortify(const char* msg) { ++g_fortify_hits; g_fortify_last = msg ? msg : ""; }
+
+// Same layout as the AArch64 va_list in bionic_libc.cpp; offs 0 = all args on __stack.
+struct TestVaList { uint64_t stack, gr_top, vr_top; int32_t gr_offs, vr_offs; };
+
+void TestFortifyChecks() {
+    auto tmp_ro = std::filesystem::temp_directory_path() / "rr3_test_fortify_ro";
+    auto tmp_ud = std::filesystem::temp_directory_path() / "rr3_test_fortify_ud";
+    std::filesystem::remove_all(tmp_ro);
+    std::filesystem::remove_all(tmp_ud);
+    std::filesystem::create_directories(tmp_ro);
+    LayeredVfs vfs;
+    vfs.Initialize(tmp_ro, tmp_ud);
+    CpuRuntime cpu;
+    ElfLoader loader(cpu);
+    BionicRuntime bionic(cpu, loader, vfs);
+    bionic.RegisterAll();
+    SetFortifyFatalHookForTests(&CountFortify);
+
+    auto sym = [&](const char* n) { uint64_t a = loader.FindHostSymbol(n); CHECK(a != 0); return a; };
+    auto u = [](const void* p) { return reinterpret_cast<uint64_t>(p); };
+    const uint64_t kUnknown = ~0ULL; // (size_t)-1: size unknown, never trips
+    // expect(n): the call before it tripped the hook exactly n times
+    auto expect = [](int n, const char* what) {
+        if (g_fortify_hits != n) {
+            std::fprintf(stderr, "fortify %s: %d hits (want %d), last '%s'\n", what, g_fortify_hits, n, g_fortify_last.c_str());
+            std::exit(1);
+        }
+        g_fortify_hits = 0;
+    };
+
+    // __memcpy_chk / __memmove_chk / __memset_chk (JIT stubs): n > dst_len is fatal.
+    alignas(16) uint8_t dst[64]{}, src[64]{};
+    for (int i = 0; i < 64; ++i) src[i] = static_cast<uint8_t>(i + 1);
+    CHECK(cpu.CallGuest(sym("__memcpy_chk"), {u(dst), u(src), 23, 23}) == u(dst));
+    CHECK(std::memcmp(dst, src, 23) == 0);
+    cpu.CallGuest(sym("__memcpy_chk"), {u(dst), u(src), 40, kUnknown});
+    CHECK(std::memcmp(dst, src, 40) == 0);
+    expect(0, "memcpy within size");
+    std::memset(dst, 0, sizeof(dst));
+    CHECK(cpu.CallGuest(sym("__memcpy_chk"), {u(dst), u(src), 24, 23}) == u(dst));
+    expect(1, "memcpy 24 > 23");
+    CHECK(g_fortify_last == "memcpy: prevented 24-byte write into 23-byte buffer");
+    CHECK(dst[0] == 0); // nothing copied
+    cpu.CallGuest(sym("__memset_chk"), {u(dst), 0xAB, 8, 8});
+    CHECK(dst[7] == 0xAB && dst[8] == 0);
+    expect(0, "memset 8 <= 8");
+    cpu.CallGuest(sym("__memset_chk"), {u(dst + 16), 0xAB, 9, 8});
+    CHECK(dst[16] == 0);
+    expect(1, "memset 9 > 8");
+    cpu.CallGuest(sym("__memmove_chk"), {u(dst), u(dst + 5), 33, 32});
+    expect(1, "memmove 33 > 32");
+
+    // __strlen_chk: len >= s_len is fatal; returns the length either way.
+    alignas(16) char sbuf[80]{};
+    for (int off = 0; off < 8; ++off) {
+        for (int len = 0; len <= 20; ++len) {
+            std::memset(sbuf, 'A', sizeof(sbuf));
+            sbuf[off + len] = '\0';
+            CHECK(cpu.CallGuest(sym("__strlen_chk"), {u(sbuf + off), static_cast<uint64_t>(len + 1)}) == static_cast<uint64_t>(len));
+            CHECK(cpu.CallGuest(sym("__strlen_chk"), {u(sbuf + off), kUnknown}) == static_cast<uint64_t>(len));
+            expect(0, "strlen within size");
+            CHECK(cpu.CallGuest(sym("__strlen_chk"), {u(sbuf + off), static_cast<uint64_t>(len)}) == static_cast<uint64_t>(len));
+            expect(1, "strlen len >= s_len");
+        }
+    }
+
+    // String copies.
+    char small[8];
+    std::memset(small, 'z', sizeof(small));
+    cpu.CallGuest(sym("__strcpy_chk"), {u(small), u("1234567"), 8});
+    CHECK(std::strcmp(small, "1234567") == 0);
+    expect(0, "strcpy 8 <= 8");
+    std::memset(small, 'z', sizeof(small));
+    cpu.CallGuest(sym("__strcpy_chk"), {u(small), u("12345678"), 8});
+    expect(1, "strcpy 9 > 8");
+    CHECK(small[0] == 'z');
+    std::strcpy(small, "abc");
+    cpu.CallGuest(sym("__strcat_chk"), {u(small), u("defg"), 8});
+    CHECK(std::strcmp(small, "abcdefg") == 0);
+    expect(0, "strcat fits");
+    std::strcpy(small, "abc");
+    cpu.CallGuest(sym("__strcat_chk"), {u(small), u("defgh"), 8});
+    CHECK(std::strcmp(small, "abc") == 0);
+    expect(1, "strcat overflow");
+    std::memset(small, 'z', sizeof(small)); // no NUL inside the buffer
+    cpu.CallGuest(sym("__strcat_chk"), {u(small), u(""), 8});
+    expect(1, "strcat dst without NUL");
+    cpu.CallGuest(sym("__strncpy_chk"), {u(small), u("ab"), 8, 8});
+    expect(0, "strncpy 8 <= 8");
+    cpu.CallGuest(sym("__strncpy_chk"), {u(small), u("ab"), 9, 8});
+    expect(1, "strncpy 9 > 8");
+    char src3[3] = {'a', 'b', 'c'}; // no NUL
+    cpu.CallGuest(sym("__strncpy_chk2"), {u(small), u("ab"), 8, kUnknown, 3});
+    expect(0, "strncpy2 src has NUL");
+    cpu.CallGuest(sym("__strncpy_chk2"), {u(small), u(src3), 8, 8, 3});
+    expect(1, "strncpy2 read past src");
+    cpu.CallGuest(sym("__strncpy_chk2"), {u(small), u(src3), 3, 8, 3});
+    expect(0, "strncpy2 n <= src_len");
+
+    // strchr / strrchr with a buffer size.
+    const char* hay = "a/b/c";
+    CHECK(cpu.CallGuest(sym("__strchr_chk"), {u(hay), '/', 6}) == u(hay + 1));
+    CHECK(cpu.CallGuest(sym("__strchr_chk"), {u(hay), 'x', 6}) == 0);
+    CHECK(cpu.CallGuest(sym("__strrchr_chk"), {u(hay), '/', 6}) == u(hay + 3));
+    CHECK(cpu.CallGuest(sym("__strrchr_chk"), {u(hay), '/', kUnknown}) == u(hay + 3));
+    expect(0, "strchr/strrchr within size");
+    cpu.CallGuest(sym("__strchr_chk"), {u(hay), 'x', 5});
+    cpu.CallGuest(sym("__strrchr_chk"), {u(hay), '/', 5});
+    expect(2, "strchr/strrchr read past end");
+
+    // printf family: %n refused, sizes enforced, truncation, INT_MAX path not tested (2 GiB).
+    char out[16];
+    int32_t nval = 1234;
+    uint64_t rc = cpu.CallGuest(sym("snprintf"), {u(out), sizeof(out), u("ab%ncd"), u(&nval)});
+    expect(1, "%n refused");
+    CHECK(g_fortify_last == "%n not allowed on Android");
+    CHECK(nval == 1234 && std::strcmp(out, "abcd") == 0 && rc == 4);
+    rc = cpu.CallGuest(sym("snprintf"), {u(out), 4, u("%s"), u("abcdef")});
+    CHECK(rc == 6 && std::strcmp(out, "abc") == 0);
+    rc = cpu.CallGuest(sym("sprintf"), {u(out), u("%s-%d"), u("x"), 7});
+    CHECK(rc == 3 && std::strcmp(out, "x-7") == 0);
+    expect(0, "snprintf/sprintf normal");
+
+    uint64_t va_args[2] = {u("hello"), 42};
+    TestVaList va{u(va_args), 0, 0, 0, 0};
+    rc = cpu.CallGuest(sym("__vsnprintf_chk"), {u(out), 16, 0, 16, u("%s %d"), u(&va)});
+    CHECK(rc == 8 && std::strcmp(out, "hello 42") == 0);
+    va = {u(va_args), 0, 0, 0, 0};
+    cpu.CallGuest(sym("__vsnprintf_chk"), {u(out), 16, 0, kUnknown, u("%s %d"), u(&va)});
+    expect(0, "vsnprintf_chk within size");
+    va = {u(va_args), 0, 0, 0, 0};
+    cpu.CallGuest(sym("__vsnprintf_chk"), {u(out), 17, 0, 16, u("%s %d"), u(&va)});
+    expect(1, "vsnprintf_chk 17 > 16");
+    va = {u(va_args), 0, 0, 0, 0};
+    rc = cpu.CallGuest(sym("__vsprintf_chk"), {u(out), 0, 9, u("%s %d"), u(&va)});
+    CHECK(rc == 8 && std::strcmp(out, "hello 42") == 0);
+    expect(0, "vsprintf_chk 8 < 9");
+    std::memset(out, 'z', sizeof(out));
+    va = {u(va_args), 0, 0, 0, 0};
+    cpu.CallGuest(sym("__vsprintf_chk"), {u(out), 0, 8, u("%s %d"), u(&va)});
+    expect(1, "vsprintf_chk 8 >= 8");
+    CHECK(out[0] == 'z'); // nothing written
+    va = {u(va_args), 0, 0, 0, 0};
+    rc = cpu.CallGuest(sym("vsprintf"), {u(out), u("%s %d"), u(&va)});
+    CHECK(rc == 8 && std::strcmp(out, "hello 42") == 0);
+    expect(0, "vsprintf (no size, as bionic)");
+
+    // read / fwrite / FD_SET with sizes (failure paths stop before any I/O).
+    cpu.CallGuest(sym("__read_chk"), {0, u(out), 17, 16});
+    expect(1, "read 17 > 16");
+    cpu.CallGuest(sym("__fwrite_chk"), {u(out), 4, 5, 0, 16});
+    expect(1, "fwrite 20 > 16");
+    cpu.CallGuest(sym("__fwrite_chk"), {u(out), 1ULL << 33, 1ULL << 33, 0, kUnknown});
+    expect(1, "fwrite size*count overflow");
+    uint64_t fdset[16]{};
+    cpu.CallGuest(sym("__FD_SET_chk"), {600, u(fdset), 128});
+    cpu.CallGuest(sym("__FD_SET_chk"), {601, u(fdset), kUnknown});
+    CHECK(cpu.CallGuest(sym("__FD_ISSET_chk"), {600, u(fdset), 128}) == 1);
+    expect(0, "FD_SET within size");
+    cpu.CallGuest(sym("__FD_SET_chk"), {1024, u(fdset), 128});
+    cpu.CallGuest(sym("__FD_SET_chk"), {3, u(fdset), 64});
+    cpu.CallGuest(sym("__FD_SET_chk"), {static_cast<uint64_t>(-1), u(fdset), 128});
+    expect(3, "FD_SET bad fd / small set");
+
+    SetFortifyFatalHookForTests(nullptr);
+    std::filesystem::remove_all(tmp_ro);
+    std::filesystem::remove_all(tmp_ud);
+    std::printf("  [PASS] test_fortify_checks\n");
+}
+
 void TestArm32ArenaStatAndFileStub() {
     static_assert(sizeof(BionicStat32) == 104);
     static_assert(offsetof(BionicStat32, st_mode) == 0x10);
@@ -571,6 +877,152 @@ void TestArm32ArenaStatAndFileStub() {
     std::printf("  [PASS] test_arm32_arena_stat_and_file_stub (fd=%d)\n", static_cast<int>(raw_fd));
 }
 
+
+// PRR (Project Resurrection, 2026-12-03, issue #1223): S4 and S6 on the 32-bit guest that
+// upstream cc69c45 added. Guest memory is the low-4GB arena, guest size_t is 32-bit (GetX
+// zero-extends R0-R3 and stack words), errno lives in the guest thread's TLS block.
+void TestArm32PrrChecks() {
+    auto tmp_ro = std::filesystem::temp_directory_path() / "rr3_test_arm32_prr_ro";
+    auto tmp_ud = std::filesystem::temp_directory_path() / "rr3_test_arm32_prr_ud";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_ro, ec);
+    std::filesystem::remove_all(tmp_ud, ec);
+    std::filesystem::create_directories(tmp_ro / "doc", ec);
+    { std::ofstream f(tmp_ro / "doc" / "console.txt"); f << "ok"; }
+    LayeredVfs vfs;
+    vfs.Initialize(tmp_ro, tmp_ud, /*is_arm32=*/true);
+    CpuRuntime cpu(GuestArch::Arm32);
+    cpu.EnsureThreadInit();
+    ElfLoader loader(cpu);
+    BionicRuntime bionic(cpu, loader, vfs);
+    bionic.RegisterAll();
+    SetFortifyFatalHookForTests(&CountFortify);
+    g_fortify_hits = 0;
+
+    auto sym = [&](const char* n) { uint64_t a = loader.FindHostSymbol(n); CHECK(a != 0); return a; };
+    auto G = [&](const char* str) { return cpu.InternGuestString(str); };
+    auto u = [](const void* p) { const uint64_t a = reinterpret_cast<uint64_t>(p); CHECK(a < 0x100000000ull); return a; };
+    auto ret32 = [](uint64_t r) { return static_cast<int32_t>(static_cast<uint32_t>(r)); };
+    const uint64_t kUnknown32 = 0xFFFFFFFFull; // (size_t)-1 on ARM32: size unknown, never trips
+    auto expect = [](int n, const char* what) {
+        if (g_fortify_hits != n) {
+            std::fprintf(stderr, "arm32 fortify %s: %d hits (want %d), last '%s'\n", what, g_fortify_hits, n, g_fortify_last.c_str());
+            std::exit(1);
+        }
+        g_fortify_hits = 0;
+    };
+
+    // __memcpy_chk / __memmove_chk / __memset_chk: upstream's ARM32 entry points were the
+    // plain functions. n > dst_len is fatal and nothing is written.
+    auto* dst = static_cast<uint8_t*>(cpu.AllocGuestMem(64, 16));
+    auto* src = static_cast<uint8_t*>(cpu.AllocGuestMem(64, 16));
+    for (int i = 0; i < 64; ++i) { src[i] = static_cast<uint8_t>(i + 1); dst[i] = 0; }
+    CHECK(cpu.CallGuest(sym("__memcpy_chk"), {u(dst), u(src), 23, 23}) == u(dst));
+    CHECK(std::memcmp(dst, src, 23) == 0);
+    cpu.CallGuest(sym("__memcpy_chk"), {u(dst), u(src), 40, kUnknown32});
+    CHECK(std::memcmp(dst, src, 40) == 0);
+    expect(0, "memcpy within size");
+    std::memset(dst, 0, 64);
+    cpu.CallGuest(sym("__memcpy_chk"), {u(dst), u(src), 24, 23});
+    expect(1, "memcpy 24 > 23");
+    CHECK(g_fortify_last == "memcpy: prevented 24-byte write into 23-byte buffer");
+    CHECK(dst[0] == 0);
+    cpu.CallGuest(sym("__memset_chk"), {u(dst), 0xAB, 9, 8});
+    CHECK(dst[0] == 0);
+    expect(1, "memset 9 > 8");
+    cpu.CallGuest(sym("__memset_chk"), {u(dst), 0xAB, 8, 8});
+    CHECK(dst[7] == 0xAB && dst[8] == 0);
+    expect(0, "memset 8 <= 8");
+    cpu.CallGuest(sym("__memmove_chk"), {u(dst), u(dst + 5), 33, 32});
+    expect(1, "memmove 33 > 32");
+    // Plain memcpy is untouched.
+    cpu.CallGuest(sym("memcpy"), {u(dst), u(src), 4});
+    CHECK(dst[3] == 4);
+    expect(0, "plain memcpy");
+
+    // __strlen_chk: len >= s_len is fatal; returns the length either way.
+    const uint64_t abc = G("abc");
+    CHECK(cpu.CallGuest(sym("__strlen_chk"), {abc, 4}) == 3);
+    CHECK(cpu.CallGuest(sym("__strlen_chk"), {abc, kUnknown32}) == 3);
+    expect(0, "strlen within size");
+    CHECK(cpu.CallGuest(sym("__strlen_chk"), {abc, 3}) == 3);
+    expect(1, "strlen 3 >= 3");
+
+    // printf family: %n refused; the pointer is consumed at guest width (4 bytes), so the
+    // argument after it is still read right.
+    auto* out = static_cast<char*>(cpu.AllocGuestMem(32, 16));
+    auto* nval = static_cast<int32_t*>(cpu.AllocGuestMem(8, 8));
+    *nval = 1234;
+    uint64_t rc = cpu.CallGuest(sym("snprintf"), {u(out), 32, G("ab%n%s"), u(nval), G("zz")});
+    expect(1, "arm32 %n refused");
+    CHECK(g_fortify_last == "%n not allowed on Android");
+    CHECK(*nval == 1234);
+    CHECK(std::strcmp(out, "abzz") == 0 && rc == 4);
+    // __vsnprintf_chk: R0-R3 = buf, size, flags, slen; stack = fmt, va_list. An ARM32
+    // va_list is a pointer to the 4-byte argument slots, passed by value.
+    auto* va32 = static_cast<uint32_t*>(cpu.AllocGuestMem(8, 8));
+    va32[0] = static_cast<uint32_t>(G("hello"));
+    va32[1] = 42;
+    rc = cpu.CallGuest(sym("__vsnprintf_chk"), {u(out), 16, 0, 16, G("%s %d"), u(va32)});
+    CHECK(rc == 8 && std::strcmp(out, "hello 42") == 0);
+    expect(0, "arm32 vsnprintf_chk within size");
+    std::memset(out, 'z', 32);
+    cpu.CallGuest(sym("__vsnprintf_chk"), {u(out), 17, 0, 16, G("%s %d"), u(va32)});
+    expect(1, "arm32 vsnprintf_chk 17 > 16");
+    CHECK(out[0] == 'z');
+
+    // __fwrite_chk: size * count overflows the guest's 32-bit size_t (bionic ARM32 aborts).
+    cpu.CallGuest(sym("__fwrite_chk"), {u(out), 0x10000, 0x10000, 0, kUnknown32});
+    expect(1, "fwrite 32-bit overflow");
+    CHECK(g_fortify_last == "fwrite: size * count overflows");
+    // __read_chk: count > SSIZE_MAX (INT32_MAX on ARM32).
+    cpu.CallGuest(sym("__read_chk"), {0, u(out), 0x80000000ull, kUnknown32});
+    expect(1, "read count > INT32_MAX");
+    cpu.CallGuest(sym("__read_chk"), {0, u(out), 33, 32});
+    expect(1, "read 33 > 32");
+    // FD_SET with a negative fd (R0 = 0xFFFFFFFF is -1 as an int).
+    auto* fdset = static_cast<uint32_t*>(cpu.AllocGuestMem(128, 8));
+    std::memset(fdset, 0, 128);
+    cpu.CallGuest(sym("__FD_SET_chk"), {0xFFFFFFFFull, u(fdset), 128});
+    cpu.CallGuest(sym("__FD_SET_chk"), {1024, u(fdset), 128});
+    expect(2, "FD_SET bad fd");
+    cpu.CallGuest(sym("__FD_SET_chk"), {40, u(fdset), 128});
+    CHECK(fdset[1] == (1u << 8));
+    expect(0, "FD_SET fd 40");
+
+    // S4: refused paths, with errno written where the ARM32 guest reads it (its TLS block).
+    const uint64_t errno_stub = sym("__errno");
+    auto guest_errno = [&]() { return *reinterpret_cast<int*>(cpu.CallGuest(errno_stub, {})); };
+    const uint64_t unc = G(R"(\\server\share\x)");
+    const uint64_t up = G("/storage/rr3/../../x");
+    *reinterpret_cast<int*>(cpu.CallGuest(errno_stub, {})) = 0;
+    CHECK(cpu.CallGuest(sym("fopen"), {unc, G("rb")}) == 0);
+    CHECK(guest_errno() == 2);
+    CHECK(cpu.CallGuest(sym("fopen"), {unc, G("wb")}) == 0);
+    CHECK(guest_errno() == 13);
+    CHECK(ret32(cpu.CallGuest(sym("open"), {up, 0})) == -1);
+    CHECK(guest_errno() == 2);
+    CHECK(ret32(cpu.CallGuest(sym("open"), {unc, 01101})) == -1);
+    CHECK(guest_errno() == 13);
+    auto* st32 = static_cast<BionicStat32*>(cpu.AllocGuestMem(sizeof(BionicStat32), 8));
+    CHECK(ret32(cpu.CallGuest(sym("stat"), {unc, u(st32)})) == -1);
+    CHECK(guest_errno() == 2);
+    CHECK(ret32(cpu.CallGuest(sym("access"), {G("C:/Windows/win.ini"), 0})) == -1);
+    CHECK(guest_errno() == 2);
+    CHECK(cpu.CallGuest(sym("opendir"), {G("C:/Windows")}) == 0);
+    CHECK(cpu.CallGuest(sym("gzopen"), {unc, G("rb")}) == 0);
+    CHECK(guest_errno() == 2);
+    // An allowed read still opens.
+    const uint64_t fp = cpu.CallGuest(sym("fopen"), {G("/storage/rr3/doc/console.txt"), G("rb")});
+    CHECK(fp != 0 && fp < 0x100000000ull);
+    CHECK(ret32(cpu.CallGuest(sym("fclose"), {fp})) == 0);
+
+    SetFortifyFatalHookForTests(nullptr);
+    std::filesystem::remove_all(tmp_ro, ec);
+    std::filesystem::remove_all(tmp_ud, ec);
+    std::printf("  [PASS] test_arm32_prr_checks\n");
+}
+
 } // namespace
 
 int main() {
@@ -582,6 +1034,9 @@ int main() {
     TestOnlineWinsockLoopbackAndOfflineBlock();
     TestArm32ArenaStatAndFileStub();
     TestRr3InitArrays();
+    TestVfsReadConfinement();  // PRR: S4/V9
+    TestFortifyChecks();       // PRR: S6/V9
+    TestArm32PrrChecks();      // PRR: S4/S6 on the 32-bit guest (cc69c45)
     std::printf("test_bionic_vfs ALL PASSED\n");
     return 0;
 }

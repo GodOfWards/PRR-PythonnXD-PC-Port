@@ -1,7 +1,12 @@
 #include "dist_tools.h"
+#include "port_folder_marker.h"  // PRR: Clear data marker (V4)
+#include "prr_abi_swap.h"  // PRR: X2, copy before delete at Extract
+#include "prr_depot_stamp.h"  // PRR: V5 depot-cache stamp (issue #1223)
 
 #include <windows.h>
 #include <bcrypt.h>
+#include <knownfolders.h>  // PRR: Clear data refuses shell folders (V4)
+#include <shlobj.h>        // PRR: SHGetKnownFolderPath (V4)
 #include <zlib.h>
 
 #include <algorithm>
@@ -570,10 +575,18 @@ bool EnsureApkResExtracted(const std::filesystem::path& apk_path,
     return true;
 }
 
+// PRR: V5 (issue #1223, pc_port/docs/pc-depot-cache.md). Upstream cleared
+// userdata/.depot whenever the cache list the game rewrote there differed from
+// the data folder's, which wipes every online download at every start. Now the
+// stamp records the data folder's own build id and cache-list size, and only a
+// change of those (other data picked) clears the cache. Saves (doc/) are never
+// touched: the only path removed is userdata_dir / ".depot".
 bool EnsureDepotOverlayConsistent(const std::filesystem::path& readonly_files_dir,
                                   const std::filesystem::path& userdata_dir,
-                                  std::string& out_status) {
+                                  std::string& out_status,
+                                  bool* out_cleared) {
     out_status.clear();
+    if (out_cleared) *out_cleared = false;
     if (userdata_dir.empty()) return true;
     std::error_code ec;
     const auto ud_depot = userdata_dir / ".depot";
@@ -586,110 +599,341 @@ bool EnsureDepotOverlayConsistent(const std::filesystem::path& readonly_files_di
         return true;
     }
 
-    const auto stamp_path = ud_depot / ".depot_source.txt";
+    const auto stamp_path = ud_depot / prr_depot::kStampFileName;
     const auto canon_ro = std::filesystem::weakly_canonical(readonly_files_dir, ec);
-    const std::string ro_sig = (canon_ro.empty() ? readonly_files_dir : canon_ro).string();
-    const std::string ro_build = ReadDepotCacheBuildId(readonly_files_dir);
-    const std::string ud_build = ReadDepotCacheBuildId(userdata_dir);
 
-    std::string saved_sig;
+    prr_depot::Stamp data;
+    data.valid = true;
+    data.build_id = ReadDepotCacheBuildId(readonly_files_dir);
+    {
+        std::error_code sec;
+        const auto ro_cache = readonly_files_dir / ".depot" / "asset_list_base.txtCache.txt";
+        if (std::filesystem::is_regular_file(ro_cache, sec)) {
+            const auto sz = std::filesystem::file_size(ro_cache, sec);
+            if (!sec) data.cache_size = static_cast<std::uint64_t>(sz);
+        }
+    }
+    data.data_dir = (canon_ro.empty() ? readonly_files_dir : canon_ro).string();
+
+    prr_depot::Stamp saved;
     if (std::filesystem::is_regular_file(stamp_path, ec)) {
-        std::ifstream sf(stamp_path);
-        std::getline(sf, saved_sig);
+        std::ifstream sf(stamp_path, std::ios::binary);
+        std::string text;
+        char buf[512];
+        // The stamp is a few short lines; cap the read so a bogus file can't grow memory.
+        while (sf && text.size() < 8192) {
+            sf.read(buf, sizeof(buf));
+            text.append(buf, static_cast<size_t>(sf.gcount()));
+        }
+        saved = prr_depot::ParseStamp(text);
     }
 
-    const bool build_mismatch = !ro_build.empty() && !ud_build.empty() && (ro_build != ud_build);
-    const bool source_changed = !saved_sig.empty() && (_stricmp(saved_sig.c_str(), ro_sig.c_str()) != 0);
-    const bool legacy_stale_cache =
-        saved_sig.empty() && !ro_build.empty() &&
-        std::filesystem::is_regular_file(ud_depot / "asset_list_base.txtCache.txt", ec) &&
-        (ud_build != ro_build);
+    auto write_stamp = [&]() {
+        std::ofstream sf(stamp_path, std::ios::binary | std::ios::trunc);
+        if (sf.is_open()) sf << prr_depot::FormatStamp(data);
+    };
 
-    if (build_mismatch || source_changed || legacy_stale_cache) {
-        std::filesystem::remove_all(ud_depot, ec);
-        std::filesystem::create_directories(ud_depot, ec);
-        std::ofstream sf(stamp_path, std::ios::trunc);
-        if (sf.is_open()) sf << ro_sig << "\n";
-        out_status = "Cleared stale userdata/.depot cache from previous RR3 data/version (saves preserved).";
-        return true;
+    switch (prr_depot::DecideAction(true, saved, data)) {
+        case prr_depot::Action::Clear: {
+            std::filesystem::remove_all(ud_depot, ec);
+            std::filesystem::create_directories(ud_depot, ec);
+            write_stamp();
+            if (out_cleared) *out_cleared = true;
+            out_status = "Cleared the download cache (userdata/.depot): the data folder changed "
+                         "(cache build " + (saved.build_id.empty() ? std::string("none") : saved.build_id) +
+                         " -> " + (data.build_id.empty() ? std::string("none") : data.build_id) +
+                         "). Saves are kept.";
+            return true;
+        }
+        case prr_depot::Action::Adopt:
+            std::filesystem::create_directories(ud_depot, ec);
+            write_stamp();
+            out_status = "Recorded the data folder for the download cache (cache build " +
+                         (data.build_id.empty() ? std::string("none") : data.build_id) + "); nothing deleted.";
+            return true;
+        case prr_depot::Action::Keep:
+        default:
+            std::filesystem::create_directories(ud_depot, ec);
+            return true;
     }
+}
 
-    std::filesystem::create_directories(ud_depot, ec);
-    if (saved_sig.empty()) {
-        std::ofstream sf(stamp_path, std::ios::trunc);
-        if (sf.is_open()) sf << ro_sig << "\n";
+// PRR: V4 fix (pc_port/docs/pc-clear-data.md). "Clear data" used to delete userdata_dir and a
+// work_bins folder found by walking up from work_bins_dir, guarded only against drive roots and
+// the data folder itself. Now every target is checked first, nothing is deleted when any check
+// fails, and the saves are zipped next to the exe before anything goes.
+namespace {
+
+// PRR: absolute, normalised, no trailing separator; follows links that exist.
+std::filesystem::path ClearCanon(const std::filesystem::path& p) {
+    if (p.empty()) return {};
+    std::error_code ec;
+    auto c = std::filesystem::weakly_canonical(p, ec);
+    if (ec || c.empty()) {
+        c = std::filesystem::absolute(p, ec);
+        if (ec || c.empty()) c = p;
+        c = c.lexically_normal();
+    }
+    if (!c.has_filename() && c != c.root_path()) c = c.parent_path();
+    return c;
+}
+
+// PRR: true when `inner` is `outer` or lies inside it (component-wise, case-insensitive).
+bool ClearPathWithin(const std::filesystem::path& inner, const std::filesystem::path& outer) {
+    if (inner.empty() || outer.empty()) return false;
+    auto i = inner.begin();
+    for (auto o = outer.begin(); o != outer.end(); ++o, ++i) {
+        if (o->empty()) continue;  // trailing separator
+        if (i == inner.end()) return false;
+        if (!PortNameEquals(i->wstring(), o->wstring())) return false;
     }
     return true;
 }
 
-bool ClearPortRuntimeFolders(const std::filesystem::path& userdata_dir,
-                             const std::filesystem::path& work_bins_dir,
-                             const std::filesystem::path& readonly_files_dir,
-                             std::string& out_status) {
+bool ClearSamePath(const std::filesystem::path& a, const std::filesystem::path& b) {
+    return ClearPathWithin(a, b) && ClearPathWithin(b, a);
+}
+
+std::filesystem::path KnownFolder(REFKNOWNFOLDERID id) {
+    PWSTR raw = nullptr;
+    std::filesystem::path out;
+    if (SUCCEEDED(SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, nullptr, &raw)) && raw) out = raw;
+    if (raw) CoTaskMemFree(raw);
+    return out;
+}
+
+// PRR: checks one candidate. Returns false (with a reason) to refuse it; sets `skip` when there
+// is nothing to delete (empty setting or folder absent).
+bool CheckClearTarget(const std::filesystem::path& p,
+                      PortFolderKind kind,
+                      const std::filesystem::path& work_bins_dir,
+                      const ClearDataGuard& guard,
+                      bool& skip,
+                      std::string& how,
+                      std::string& reason) {
+    skip = false;
     std::error_code ec;
-    const auto ro_canon = readonly_files_dir.empty()
-                              ? std::filesystem::path()
-                              : std::filesystem::weakly_canonical(readonly_files_dir, ec);
-
-    auto is_safe_target = [&](const std::filesystem::path& p) -> bool {
-        if (p.empty()) return false;
-        std::error_code lec;
-        auto c = std::filesystem::weakly_canonical(p, lec);
-        if (c.empty()) c = p.lexically_normal();
-        if (c == c.root_path() || c.filename().empty()) return false;
-        if (!ro_canon.empty() && _wcsicmp(c.c_str(), ro_canon.c_str()) == 0) return false;
-        return true;
-    };
-
-    int removed = 0;
-    std::vector<std::string> errors;
-    auto remove_dir = [&](const std::filesystem::path& p, const char* label) {
-        if (p.empty()) return;
-        std::error_code lec;
-        if (!std::filesystem::exists(p, lec)) return;
-        if (!is_safe_target(p)) {
-            errors.push_back(std::string("Refused unsafe ") + label + " path: " + p.string());
-            return;
-        }
-        std::filesystem::remove_all(p, lec);
-        if (lec) {
-            errors.push_back(std::string("Could not remove ") + label + ": " + lec.message());
-        } else {
-            ++removed;
-        }
-    };
-
-    // If work_bins_dir points inside work_bins/lib/arm64-v8a, remove the top-level work_bins folder.
-    std::filesystem::path wb_root = work_bins_dir;
-    if (!wb_root.empty()) {
-        std::filesystem::path cur = wb_root.lexically_normal();
-        for (int i = 0; i < 3 && cur.has_parent_path(); ++i) {
-            if (_wcsicmp(cur.filename().c_str(), L"work_bins") == 0) {
-                wb_root = cur;
-                break;
-            }
-            cur = cur.parent_path();
-        }
-    }
-
-    remove_dir(userdata_dir, "userdata");
-    remove_dir(wb_root, "work_bins");
-
-    if (!errors.empty()) {
-        std::ostringstream oss;
-        for (size_t i = 0; i < errors.size(); ++i) {
-            if (i > 0) oss << "\n";
-            oss << errors[i];
-        }
-        out_status = oss.str();
+    if (p.empty()) { skip = true; return true; }
+    if (std::filesystem::is_symlink(p, ec)) {
+        reason = "it is a link, not a folder the port made";
         return false;
     }
-    if (removed == 0) {
-        out_status = "Nothing to delete (userdata and work_bins are already gone).";
+    if (!std::filesystem::exists(p, ec)) { skip = true; return true; }
+    // PRR: MSVC's is_symlink is false for a junction; refuse any reparse point.
+    const DWORD attrs = GetFileAttributesW(p.c_str());
+    if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_REPARSE_POINT)) {
+        reason = "it is a link or junction, not a folder the port made";
+        return false;
+    }
+    if (!std::filesystem::is_directory(p, ec)) {
+        reason = "it is not a folder";
+        return false;
+    }
+    const auto c = ClearCanon(p);
+    if (c.empty() || c == c.root_path() || !c.has_relative_path()) {
+        reason = "it is a drive root";
+        return false;
+    }
+    for (const auto& k : guard.keep) {
+        const auto kc = ClearCanon(k);
+        if (kc.empty()) continue;
+        if (ClearPathWithin(kc, c)) {
+            reason = ClearSamePath(kc, c) ? "it is a protected folder (" + kc.string() + ")"
+                                          : "it contains a protected folder (" + kc.string() + ")";
+            return false;
+        }
+    }
+    const auto dc = ClearCanon(guard.data_dir);
+    if (!dc.empty() && ClearPathWithin(c, dc)) {
+        reason = "it is inside the game data folder (" + dc.string() + ")";
+        return false;
+    }
+    if (HasPortFolderMarker(c)) {
+        how = "made by the port";
         return true;
     }
-    out_status = "Deleted userdata and work_bins.";
+    if (PortFolderHoldsOnlyPortEntries(c, kind, work_bins_dir)) {
+        how = "no marker yet, holds only port files";
+        return true;
+    }
+    // PRR: migration for userdata made before the marker existed: the game writes its own files
+    // there, so the content check above fails. Accept it only at the default <base>\userdata
+    // path and only when the port's own /proc files show the port has used it.
+    if (kind == PortFolderKind::Userdata && !guard.default_userdata.empty() &&
+        ClearSamePath(c, ClearCanon(guard.default_userdata)) &&
+        std::filesystem::is_regular_file(c / "_proc" / "cpuinfo", ec)) {
+        how = "default userdata folder from an older version";
+        return true;
+    }
+    reason = "it has no Project Resurrection marker and holds files the port did not make";
+    return false;
+}
+
+// PRR: number of entries recorded in a zip's End of Central Directory, or -1.
+long long ZipEntryCount(const std::filesystem::path& zip_path) {
+    std::ifstream in(zip_path, std::ios::binary | std::ios::ate);
+    if (!in.is_open()) return -1;
+    const int64_t size = static_cast<int64_t>(in.tellg());
+    if (size < 22) return -1;
+    const size_t tail_len = static_cast<size_t>(std::min<int64_t>(size, 65557));
+    std::vector<uint8_t> tail(tail_len);
+    in.seekg(size - static_cast<int64_t>(tail_len), std::ios::beg);
+    in.read(reinterpret_cast<char*>(tail.data()), static_cast<std::streamsize>(tail_len));
+    if (!in.good()) return -1;
+    int64_t eocd = -1;
+    if (!FindZipEocd(tail.data(), tail.size(), eocd)) return -1;
+    return static_cast<long long>(ReadLe16(tail.data() + eocd + 10));
+}
+
+}  // namespace
+
+ClearDataGuard MakeClearDataGuard(const PcConfig& cfg) {
+    ClearDataGuard g;
+    PcConfig defaults;
+    ApplyPortableDefaultPaths(defaults);
+    g.default_userdata = defaults.userdata_dir;
+    const auto exe_dir = GetExecutableDir();
+    g.keep.push_back(exe_dir);
+    if (!defaults.userdata_dir.empty()) {
+        g.keep.push_back(std::filesystem::path(defaults.userdata_dir).parent_path());  // base dir
+    }
+    // PRR (issue #1223): upstream 1.3.1's version folders live in <base>\versions; that folder
+    // itself (all versions at once) is never a target.
+    g.keep.push_back(GetPortBaseDir() / "versions");
+    const auto ini = ResolveDefaultConfigPath();
+    if (ini.has_parent_path()) g.keep.push_back(ini.parent_path());
+    if (!cfg.apk_path.empty()) {
+        g.keep.push_back(std::filesystem::path(cfg.apk_path));
+        g.keep.push_back(std::filesystem::path(cfg.apk_path).parent_path());
+    }
+    if (!cfg.readonly_files_dir.empty()) {
+        g.keep.push_back(cfg.readonly_files_dir);
+        g.data_dir = cfg.readonly_files_dir;
+    }
+    for (const KNOWNFOLDERID& id : {FOLDERID_Profile, FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads,
+                                FOLDERID_Pictures, FOLDERID_Music, FOLDERID_Videos, FOLDERID_RoamingAppData,
+                                FOLDERID_LocalAppData, FOLDERID_ProgramFiles, FOLDERID_ProgramFilesX86,
+                                FOLDERID_Windows, FOLDERID_Public, FOLDERID_PublicDesktop,
+                                FOLDERID_PublicDocuments, FOLDERID_ProgramData, FOLDERID_SavedGames,
+                                FOLDERID_SkyDrive}) {
+        auto p = KnownFolder(id);
+        if (!p.empty()) g.keep.push_back(p);
+    }
+    return g;
+}
+
+bool ResolveClearTargets(const std::filesystem::path& userdata_dir,
+                         const std::filesystem::path& work_bins_dir,
+                         const ClearDataGuard& guard,
+                         std::vector<ClearDataTarget>& out_targets,
+                         std::string& out_status) {
+    out_targets.clear();
+    std::vector<std::string> refused;
+    struct Cand { std::filesystem::path path; PortFolderKind kind; const char* label; };
+    const Cand cands[] = {
+        {userdata_dir, PortFolderKind::Userdata, "userdata"},
+        {PortWorkBinsRoot(work_bins_dir), PortFolderKind::WorkBins, "work_bins"},
+    };
+    for (const auto& c : cands) {
+        bool skip = false;
+        std::string how, reason;
+        if (!CheckClearTarget(c.path, c.kind, work_bins_dir, guard, skip, how, reason)) {
+            refused.push_back(std::string("Refused ") + c.label + " folder " + c.path.string() + ": " + reason + ".");
+            continue;
+        }
+        if (skip) continue;
+        bool dup = false;
+        for (const auto& t : out_targets) dup = dup || ClearSamePath(ClearCanon(t.path), ClearCanon(c.path));
+        if (!dup) out_targets.push_back({c.path, c.label, how});
+    }
+    if (!refused.empty()) {
+        std::ostringstream oss;
+        for (size_t i = 0; i < refused.size(); ++i) oss << (i ? "\n" : "") << refused[i];
+        oss << "\nNothing was deleted. Check the folder settings, or delete the folders by hand.";
+        out_status = oss.str();
+        out_targets.clear();
+        return false;
+    }
+    out_status = out_targets.empty() ? "Nothing to delete (userdata and work_bins are already gone)." : "";
     return true;
+}
+
+namespace {
+
+// PRR: zips userdata_dir\doc to backup_dir (when saves_go is true and doc holds files), checks the
+// zip, then removes every target. Shared by Clear data and Delete version (issue #1223).
+bool BackupSavesThenRemove(const std::vector<ClearDataTarget>& targets,
+                           const std::filesystem::path& userdata_dir,
+                           bool saves_go,
+                           const std::filesystem::path& backup_dir,
+                           std::string& out_status,
+                           std::string* out_backup_note = nullptr) {
+    // PRR: back up the saves before anything is deleted; stop if the backup fails.
+    std::string backup_note;
+    std::error_code ec;
+    const auto doc = userdata_dir / "doc";
+    size_t doc_files = 0;
+    uintmax_t doc_bytes = 0;
+    if (saves_go && CountFilesInDir(doc, doc_files, doc_bytes) && doc_files > 0) {
+        const auto bc = ClearCanon(backup_dir);
+        if (bc.empty()) {
+            out_status = "No folder for the save backup. Nothing was deleted.";
+            return false;
+        }
+        for (const auto& t : targets) {
+            if (ClearPathWithin(bc, ClearCanon(t.path))) {
+                out_status = "The save backup folder " + bc.string() + " is inside " + t.path.string() +
+                             ". Nothing was deleted.";
+                return false;
+            }
+        }
+        const auto zip = bc / ("prr_clear_backup_" + MakeTimestampSuffix() + ".zip");
+        std::string st;
+        const bool ok = ExportSaveFile(userdata_dir, zip, st);
+        const long long n = ok ? ZipEntryCount(zip) : -1;
+        if (!ok || n != static_cast<long long>(doc_files)) {
+            out_status = "Could not back up the saves (" + (ok ? "the backup holds " + std::to_string(n) + " of " +
+                         std::to_string(doc_files) + " files" : st) + "). Nothing was deleted.";
+            return false;
+        }
+        backup_note = "\nSaves backed up to " + zip.string() + ".";
+    }
+
+    std::vector<std::string> errors;
+    int removed = 0;
+    for (const auto& t : targets) {
+        std::error_code lec;
+        std::filesystem::remove_all(t.path, lec);
+        if (lec) errors.push_back("Could not remove " + t.label + " (" + t.path.string() + "): " + lec.message());
+        else ++removed;
+    }
+    if (!errors.empty()) {
+        std::ostringstream oss;
+        for (size_t i = 0; i < errors.size(); ++i) oss << (i ? "\n" : "") << errors[i];
+        out_status = oss.str() + backup_note;
+        return false;
+    }
+    // PRR (issue #1223): shared by Clear data and Delete version, so it counts folders; wording
+    // follows upstream 4de1e25.
+    out_status = (removed == 1 ? std::string("Deleted 1 folder.")
+                               : "Deleted " + std::to_string(removed) + " folders.") + backup_note;
+    if (out_backup_note) *out_backup_note = backup_note;
+    return true;
+}
+
+}  // namespace
+
+bool ClearPortRuntimeFolders(const std::filesystem::path& userdata_dir,
+                             const std::filesystem::path& work_bins_dir,
+                             const ClearDataGuard& guard,
+                             const std::filesystem::path& backup_dir,
+                             std::string& out_status) {
+    std::vector<ClearDataTarget> targets;
+    if (!ResolveClearTargets(userdata_dir, work_bins_dir, guard, targets, out_status)) return false;
+    if (targets.empty()) return true;
+    bool userdata_targeted = false;
+    for (const auto& t : targets) userdata_targeted = userdata_targeted || t.label == "userdata";
+    return BackupSavesThenRemove(targets, userdata_dir, userdata_targeted, backup_dir, out_status);
 }
 
 std::string ComputeFileSha256Hex(const std::filesystem::path& path) {
@@ -1136,6 +1380,9 @@ bool ExtractArm64LibsFromApk(const std::filesystem::path& apk_path,
         out_status = "Unpacked " + std::to_string(extracted.size()) +
                      " files (other RR3 build).";
     }
+    // PRR: mark the work_bins root as made by the port while it holds only extracted libraries,
+    // so "Clear data" may delete it later (V4, pc_port/docs/pc-clear-data.md).
+    MarkPortFolderIfOurs(PortWorkBinsRoot(out_arm64_dir), PortFolderKind::WorkBins, out_arm64_dir);
     return true;
 }
 
@@ -1908,7 +2155,11 @@ std::string DetectInstalledGameVersion(const PcConfig& cfg) {
     return "14.0.1";
 }
 
-std::string SanitizeVersionProfileId(const std::string& raw) {
+namespace {
+// PRR (issue #1223): upstream's sanitizing without the "RR3-Custom" fallback, so
+// CreateVersionProfile can tell the player why a typed name is refused instead of quietly
+// using another one.
+std::string SanitizeVersionProfileIdRaw(const std::string& raw) {
     std::string out;
     out.reserve(std::min<size_t>(raw.size(), 48));
     bool prev_dash = false;
@@ -1927,7 +2178,20 @@ std::string SanitizeVersionProfileId(const std::string& raw) {
     }
     while (!out.empty() && (out.back() == '-' || out.back() == '.')) out.pop_back();
     while (!out.empty() && (out.front() == '-' || out.front() == '.')) out.erase(out.begin());
-    if (out.empty() || out == "." || out == "..") return "RR3-Custom";
+    return out;
+}
+
+// PRR (issue #1223, S4): the legacy profile's profile.ini, in <base> rather than upstream's
+// <base>\userdata (which the game lib can write). See SaveVersionProfileMeta.
+std::filesystem::path LegacyProfileIniPath(const std::filesystem::path& base_dir) {
+    return base_dir / "profile.ini";
+}
+}  // namespace
+
+std::string SanitizeVersionProfileId(const std::string& raw) {
+    const std::string out = SanitizeVersionProfileIdRaw(raw);
+    // PRR (issue #1223): also refuse device names (CON, NUL, ...); see IsSafeVersionProfileId.
+    if (out.empty() || out == "." || out == ".." || !IsSafeVersionProfileId(out)) return "RR3-Custom";
     return out;
 }
 
@@ -1972,7 +2236,9 @@ std::vector<VersionProfileInfo> ListVersionProfiles(const std::filesystem::path&
             if (ec) break;
             if (!entry.is_directory(ec)) continue;
             std::string id = entry.path().filename().string();
-            if (id.empty() || id[0] == '.') continue;
+            // PRR (issue #1223): list only folder names the port makes. Any other name would be
+            // sanitized to a different folder on load or delete.
+            if (!IsSafeVersionProfileId(id)) continue;
             VersionProfileInfo info;
             info.id = id;
             info.display_name = id;
@@ -2004,7 +2270,7 @@ std::vector<VersionProfileInfo> ListVersionProfiles(const std::filesystem::path&
         leg.is_legacy = true;
         leg.has_libs = std::filesystem::is_regular_file(leg_wb / "libRealRacing3.so", ec);
         bool has_on = false;
-        ReadProfileIniFile(leg_ud / "profile.ini",
+        ReadProfileIniFile(LegacyProfileIniPath(base_dir),  // PRR: S4, not userdata
                            leg.apk_path, leg.readonly_files_dir, leg.online_mode, has_on);
         list.push_back(std::move(leg));
     }
@@ -2017,12 +2283,16 @@ bool SaveVersionProfileMeta(const std::filesystem::path& base_dir,
     std::error_code ec;
     std::filesystem::path meta_path;
     if (profile_id.empty()) {
-        const auto ud = base_dir / "userdata";
-        std::filesystem::create_directories(ud, ec);
-        meta_path = ud / "profile.ini";
+        // PRR (issue #1223, S4): upstream 274e8a4 keeps the legacy profile's profile.ini in
+        // <base>\userdata, which the game lib can write. Its readonly_files_dir decides which
+        // folder the game may read, so it is kept in <base> instead (the legacy profile's root,
+        // as versions\<id>\profile.ini is a version's).
+        meta_path = LegacyProfileIniPath(base_dir);
     } else {
-        const std::string safe_id = SanitizeVersionProfileId(profile_id);
-        const auto root = base_dir / "versions" / safe_id;
+        // PRR (issue #1223): write only to the folder this id names; upstream sanitized it, which
+        // can name another folder.
+        if (!IsSafeVersionProfileId(profile_id)) return false;
+        const auto root = base_dir / "versions" / profile_id;
         std::filesystem::create_directories(root, ec);
         meta_path = root / "profile.ini";
     }
@@ -2036,18 +2306,22 @@ bool SaveVersionProfileMeta(const std::filesystem::path& base_dir,
 
 bool LoadVersionProfileMeta(const std::filesystem::path& base_dir,
                             const std::string& profile_id,
-                            PcConfig& cfg) {
+                            PcConfig& cfg,
+                            bool* out_wants_online) {
+    if (out_wants_online) *out_wants_online = false;
     std::error_code ec;
     std::filesystem::path meta_ini;
     if (profile_id.empty()) {
         cfg.active_version.clear();
         cfg.userdata_dir = (base_dir / "userdata").lexically_normal().string();
         cfg.work_bins_dir = ResolveProfileWorkBinsDir(base_dir).string();
-        meta_ini = base_dir / "userdata" / "profile.ini";
+        meta_ini = LegacyProfileIniPath(base_dir);  // PRR: S4, see SaveVersionProfileMeta
     } else {
-        const std::string safe_id = SanitizeVersionProfileId(profile_id);
-        const auto root = (base_dir / "versions" / safe_id).lexically_normal();
-        cfg.active_version = safe_id;
+        // PRR (issue #1223): refuse an id that isn't a folder name the port makes (upstream
+        // sanitized it, which switches to another folder than the one listed).
+        if (!IsSafeVersionProfileId(profile_id)) return false;
+        const auto root = (base_dir / "versions" / profile_id).lexically_normal();
+        cfg.active_version = profile_id;
         cfg.userdata_dir = (root / "userdata").lexically_normal().string();
         cfg.work_bins_dir = ResolveProfileWorkBinsDir(root).string();
         meta_ini = root / "profile.ini";
@@ -2061,7 +2335,11 @@ bool LoadVersionProfileMeta(const std::filesystem::path& base_dir,
         ReadProfileIniFile(meta_ini, apk, ro, on, has_on);
         cfg.apk_path = apk;
         cfg.readonly_files_dir = ro;
-        if (has_on) cfg.online_mode = on;
+        // PRR (issue #1223, S1; pc_port/docs/pc-online-safety.md): a value read from a file never
+        // turns Online mode on. "off" is applied (the safe way); "on" is only reported, and the
+        // launcher asks the player.
+        if (has_on && !on) cfg.online_mode = false;
+        if (has_on && on && !cfg.online_mode && out_wants_online) *out_wants_online = true;
     } else {
         cfg.apk_path.clear();
         cfg.readonly_files_dir.clear();
@@ -2070,15 +2348,14 @@ bool LoadVersionProfileMeta(const std::filesystem::path& base_dir,
     return true;
 }
 
-bool CreateVersionProfile(const std::filesystem::path& base_dir,
-                          const std::string& raw_name,
-                          PcConfig& cfg,
-                          std::string& out_profile_id,
-                          std::string& out_status) {
-    out_profile_id.clear();
+bool VersionProfileIdFromName(const std::string& raw_name,
+                              std::string& out_id,
+                              std::string& out_error) {
+    out_id.clear();
+    out_error.clear();
     const std::string trimmed = TrimAscii(raw_name);
     if (trimmed.empty()) {
-        out_status = "Type a name first.";
+        out_error = "Type a name first.";
         return false;
     }
     // Require at least one alphanumeric character in the input.
@@ -2090,14 +2367,33 @@ bool CreateVersionProfile(const std::filesystem::path& base_dir,
         }
     }
     if (!has_alnum) {
-        out_status = "Use at least one letter or number.";
+        out_error = "Use at least one letter or number.";
         return false;
     }
+    // PRR (issue #1223): upstream's SanitizeVersionProfileId turns a Windows device name (CON,
+    // NUL, COM1, ...) into "RR3-Custom", which would create a folder the player didn't name. Refuse
+    // it with a reason instead. Separators, ':', '..' and trailing dots or spaces never reach the
+    // folder name: the sanitizer keeps only A-Z a-z 0-9 . _ - and trims dots and dashes.
+    const std::string id = SanitizeVersionProfileIdRaw(trimmed);
+    if (!IsSafeVersionProfileId(id)) {
+        out_error = "'" + id + "' is a name Windows reserves for devices. Pick another name.";
+        return false;
+    }
+    out_id = id;
+    return true;
+}
 
-    const std::string safe_id = SanitizeVersionProfileId(trimmed);
+bool CreateVersionProfile(const std::filesystem::path& base_dir,
+                          const std::string& raw_name,
+                          PcConfig& cfg,
+                          std::string& out_profile_id,
+                          std::string& out_status) {
+    out_profile_id.clear();
+    std::string safe_id;
+    if (!VersionProfileIdFromName(raw_name, safe_id, out_status)) return false;
     const auto ver_root = (base_dir / "versions" / safe_id).lexically_normal();
     std::error_code ec;
-    if (std::filesystem::exists(ver_root, ec)) {
+    if (std::filesystem::exists(ver_root, ec) || std::filesystem::is_symlink(ver_root, ec)) {
         out_status = "Version '" + safe_id + "' already exists.";
         return false;
     }
@@ -2123,6 +2419,12 @@ bool CreateVersionProfile(const std::filesystem::path& base_dir,
     cfg.online_mode = false;
     SaveVersionProfileMeta(base_dir, safe_id, cfg);
 
+    // PRR (issue #1223, V4; pc_port/docs/pc-clear-data.md): mark the folders the port just made so
+    // Delete version can remove them later. The version folder last, after profile.ini.
+    MarkPortFolderIfOurs(PortWorkBinsRoot(wb), PortFolderKind::WorkBins, wb);
+    MarkPortFolderIfOurs(ud, PortFolderKind::Userdata);
+    MarkPortFolderIfOurs(ver_root, PortFolderKind::VersionRoot);
+
     out_profile_id = safe_id;
     out_status = "Created versions/" + safe_id + "/";
     return true;
@@ -2130,48 +2432,136 @@ bool CreateVersionProfile(const std::filesystem::path& base_dir,
 
 bool DeleteVersionProfile(const std::filesystem::path& base_dir,
                           const std::string& profile_id,
-                          const std::filesystem::path& readonly_files_dir,
+                          const ClearDataGuard& guard,
+                          const std::filesystem::path& backup_dir,
                           std::string& out_status) {
+    // PRR (issue #1223, V4; pc_port/docs/pc-clear-data.md): upstream deleted the legacy folders
+    // through the old, unchecked Clear data, and a version folder after only a prefix check.
+    // Both now take the Clear data checks and the save backup.
     if (profile_id.empty()) {
-        return ClearPortRuntimeFolders(base_dir / "userdata",
-                                       base_dir / "work_bins" / "lib" / "arm64-v8a",
-                                       readonly_files_dir,
-                                       out_status);
+        ClearDataGuard g = guard;
+        g.default_userdata = base_dir / "userdata";
+        const bool ok = ClearPortRuntimeFolders(base_dir / "userdata",
+                                                base_dir / "work_bins" / "lib" / "arm64-v8a",
+                                                g, backup_dir, out_status);
+        // PRR (issue #1223): the legacy profile.ini lives in <base> (S4), so it isn't removed
+        // with userdata as upstream's was; remove it here so a later legacy folder starts clean.
+        if (ok) {
+            std::error_code rec;
+            std::filesystem::remove(LegacyProfileIniPath(base_dir), rec);
+        }
+        return ok;
     }
 
-    const std::string safe_id = SanitizeVersionProfileId(profile_id);
+    if (!IsSafeVersionProfileId(profile_id)) {
+        out_status = "Refused version folder name '" + profile_id +
+                     "': not a name the port makes. Nothing was deleted.";
+        return false;
+    }
     const auto versions_root = (base_dir / "versions").lexically_normal();
-    const auto target = (versions_root / safe_id).lexically_normal();
+    const auto target = (versions_root / profile_id).lexically_normal();
     std::error_code ec;
-    if (!std::filesystem::exists(target, ec)) {
-        out_status = "Version folder '" + safe_id + "' is already gone.";
+    if (!std::filesystem::exists(target, ec) && !std::filesystem::is_symlink(target, ec)) {
+        out_status = "Version folder '" + profile_id + "' is already gone.";
         return true;
     }
 
-    const auto c_root = std::filesystem::weakly_canonical(versions_root, ec);
-    const auto c_tgt = std::filesystem::weakly_canonical(target, ec);
-    if (c_root.empty() || c_tgt.empty() ||
-        c_tgt.wstring().rfind(c_root.wstring(), 0) != 0 ||
-        _wcsicmp(c_tgt.c_str(), c_root.c_str()) == 0) {
-        out_status = "Blocked invalid folder path.";
+    // The versions folder itself must be a plain folder: a link there would move every target.
+    const DWORD vattrs = GetFileAttributesW(versions_root.c_str());
+    if (std::filesystem::is_symlink(versions_root, ec) ||
+        (vattrs != INVALID_FILE_ATTRIBUTES && (vattrs & FILE_ATTRIBUTE_REPARSE_POINT))) {
+        out_status = "Refused: " + versions_root.string() + " is a link or junction. Nothing was deleted.";
         return false;
     }
-    if (!readonly_files_dir.empty()) {
-        const auto c_ro = std::filesystem::weakly_canonical(readonly_files_dir, ec);
-        if (!c_ro.empty() && _wcsicmp(c_tgt.c_str(), c_ro.c_str()) == 0) {
-            out_status = "Won't delete your read-only game data folder.";
+
+    ClearDataGuard g = guard;
+    g.default_userdata = target / "userdata";  // older unmarked userdata accepted only here
+
+    bool skip = false;
+    std::string how, reason;
+    if (!CheckClearTarget(target, PortFolderKind::VersionRoot, {}, g, skip, how, reason)) {
+        out_status = "Refused version folder " + target.string() + ": " + reason + ".\nNothing was deleted.";
+        return false;
+    }
+    const auto c_root = ClearCanon(versions_root);
+    const auto c_tgt = ClearCanon(target);
+    if (c_root.empty() || c_tgt.empty() || !ClearPathWithin(c_tgt, c_root) || ClearSamePath(c_tgt, c_root)) {
+        out_status = "Refused unsafe version folder path " + target.string() + ". Nothing was deleted.";
+        return false;
+    }
+    if (skip) {
+        out_status = "Version folder '" + profile_id + "' is already gone.";
+        return true;
+    }
+
+    // What is inside goes through the Clear data checks too.
+    std::vector<ClearDataTarget> inner;
+    std::string inner_st;
+    if (!ResolveClearTargets(target / "userdata", target / "work_bins" / "lib" / "arm64-v8a", g, inner, inner_st)) {
+        out_status = "Refused version '" + profile_id + "':\n" + inner_st;
+        return false;
+    }
+
+    const std::vector<ClearDataTarget> targets = {{target, "version folder", how}};
+    std::string backup_note;
+    if (!BackupSavesThenRemove(targets, target / "userdata", true, backup_dir, out_status, &backup_note)) {
+        return false;
+    }
+    out_status = "Deleted versions/" + profile_id + "." + backup_note;
+    return true;
+}
+
+namespace {
+
+// PRR (issue #1223, V4; pc_port/docs/pc-clear-data.md): upstream cc69c45 deletes a version's
+// lib\<abi> folders before copying the new libraries in (the other ABI's, and the target's
+// own). Those deletes take the same rules as Delete version, scaled to one folder:
+//  - no link or junction anywhere from versions\ down to the ABI folder (MSVC's is_symlink
+//    is false for a junction, so any reparse point is refused), else remove_all could reach
+//    a folder outside the port's;
+//  - the ABI folder holds only regular *.so files (what Extract puts there), else it holds
+//    something of the player's and is kept.
+// Returns false with a message, having deleted nothing, when a rule refuses.
+bool PrrIsLinkOrJunction(const std::filesystem::path& p) {
+    std::error_code ec;
+    if (std::filesystem::is_symlink(p, ec)) return true;
+    const DWORD attrs = GetFileAttributesW(p.c_str());
+    return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_REPARSE_POINT);
+}
+
+bool PrrCheckAbiDirRemovable(const std::filesystem::path& versions_root,
+                             const std::filesystem::path& abi_dir,
+                             std::string& out_status) {
+    std::error_code ec;
+    // Every folder from versions\ down to abi_dir: versions, <id>, work_bins, lib, <abi>.
+    const auto rel = abi_dir.lexically_relative(versions_root);
+    if (rel.empty() || *rel.begin() == "..") {
+        out_status = "Refused: " + abi_dir.string() + " is not inside " + versions_root.string() + ".";
+        return false;
+    }
+    std::filesystem::path cur = versions_root;
+    if (PrrIsLinkOrJunction(cur)) {
+        out_status = "Refused: " + cur.string() + " is a link or junction. Nothing was deleted.";
+        return false;
+    }
+    for (const auto& part : rel) {
+        cur /= part;
+        if (!std::filesystem::exists(cur, ec) && !std::filesystem::is_symlink(cur, ec)) return true;  // nothing below
+        if (PrrIsLinkOrJunction(cur)) {
+            out_status = "Refused: " + cur.string() + " is a link or junction. Nothing was deleted.";
             return false;
         }
     }
-
-    std::filesystem::remove_all(target, ec);
-    if (ec) {
-        out_status = "Couldn't delete version '" + safe_id + "': " + ec.message();
+    if (!std::filesystem::is_directory(abi_dir, ec) ||
+        !port_folder_detail::OnlySoFiles(abi_dir, false)) {
+        out_status = "Refused: " + abi_dir.string() +
+                     " holds files the port did not put there. Nothing was deleted.";
         return false;
     }
-    out_status = "Deleted versions/" + safe_id + ".";
     return true;
 }
+
+}  // namespace
 
 bool ExtractApkToVersionProfile(const std::filesystem::path& apk_path,
                                 const std::filesystem::path& base_dir,
@@ -2202,7 +2592,9 @@ bool ExtractApkToVersionProfile(const std::filesystem::path& apk_path,
     // - On an already populated auto-named profile when extracting a different build: switch to
     //   versions/<suggested_id>/ without touching the previous profile's profile.ini.
     // - Otherwise (custom snapshot name or updating the same version): extract into active_version.
-    const std::string prev_active = cfg.active_version;
+    // PRR (issue #1223): an active_version that isn't a name the port makes (hand-edited
+    // rr3_pc.ini) is treated as the legacy root, so versions/<it> is never used as a path.
+    const std::string prev_active = IsSafeVersionProfileId(cfg.active_version) ? cfg.active_version : std::string();
     std::string prev_saved_apk;
     std::string prev_saved_ro;
     bool prev_saved_online = false;
@@ -2233,24 +2625,52 @@ bool ExtractApkToVersionProfile(const std::filesystem::path& apk_path,
     const auto dst_abi = (ver_root / "work_bins" / "lib" / (staged_is_arm32 ? "armeabi-v7a" : "arm64-v8a")).lexically_normal();
     const auto other_abi = (ver_root / "work_bins" / "lib" / (staged_is_arm32 ? "arm64-v8a" : "armeabi-v7a")).lexically_normal();
     const auto dst_ud = (ver_root / "userdata").lexically_normal();
-    std::filesystem::remove_all(other_abi, ec);
-    std::filesystem::remove_all(dst_abi, ec);
-    std::filesystem::create_directories(dst_abi, ec);
-    std::filesystem::create_directories(dst_ud, ec);
-
-    for (const auto& entry : std::filesystem::directory_iterator(staging_arm64, ec)) {
-        if (ec || !entry.is_regular_file(ec)) continue;
-        std::filesystem::copy_file(entry.path(), dst_abi / entry.path().filename(),
-                                   std::filesystem::copy_options::overwrite_existing, ec);
-        if (ec) {
+    // PRR (issue #1223, V4): both deletes are checked first; if either is refused, nothing
+    // is deleted and Extract stops (see PrrCheckAbiDirRemovable).
+    {
+        const auto versions_root = (base_dir / "versions").lexically_normal();
+        std::string rm_st;
+        if (!PrrCheckAbiDirRemovable(versions_root, other_abi, rm_st) ||
+            !PrrCheckAbiDirRemovable(versions_root, dst_abi, rm_st)) {
             std::filesystem::remove_all(staging_root, ec);
-            out_status = "Failed moving extracted library into versions/" + profile_id + ": " + ec.message();
+            out_status = rm_st;
             return false;
         }
     }
-    std::filesystem::remove_all(staging_root, ec);
+    // PRR (issue #1223, X2): copy before delete. Upstream deleted both ABI folders first, so a
+    // failed copy left the version with no libs. The old libs are moved aside into staging
+    // (same volume, no links: checked above) and deleted only after the new ones are all
+    // copied; a failed copy puts them back (prr_abi_swap.h, pc_port/docs/pc-extract-copy-first.md).
+    std::filesystem::create_directories(dst_ud, ec);
+    {
+        const auto prev_abi = staging_root / "previous";
+        std::string swap_err;
+        switch (prr_abi::ReplaceAbiDir(staging_arm64, dst_abi, other_abi, prev_abi, swap_err)) {
+            case prr_abi::SwapResult::Ok:
+                break;
+            case prr_abi::SwapResult::NothingChanged:
+                std::filesystem::remove_all(staging_root, ec);
+                out_status = "Couldn't move the current libraries of versions/" + profile_id +
+                             " aside: " + swap_err + ". Nothing was changed.";
+                return false;
+            case prr_abi::SwapResult::RolledBack:
+                std::filesystem::remove_all(staging_root, ec);
+                out_status = "Failed copying the new libraries into versions/" + profile_id + ": " +
+                             swap_err + ". The old libraries were kept.";
+                return false;
+            case prr_abi::SwapResult::OldLibsInBackup:
+                // Keep staging: it holds the old libs.
+                out_status = "Failed copying the new libraries into versions/" + profile_id + " (" +
+                             swap_err + "). The old libraries are in " + prev_abi.string() + ".";
+                return false;
+        }
+    }
+    std::filesystem::remove_all(staging_root, ec);  // PRR: also deletes the old libs (previous)
 
     // Never write back to prev_active's profile.ini here; cfg already holds the new APK path.
+    // PRR (issue #1223, S1; pc_port/docs/pc-online-safety.md): upstream turned Online mode on in
+    // both branches below for a Project Resurrection lib. It stays the player's choice: the
+    // launcher asks after extraction. Loading the target's profile.ini can turn it off, never on.
     const bool switching_profile = (profile_id != prev_active);
     const bool target_has_meta = std::filesystem::is_regular_file(ver_root / "profile.ini", ec);
     if (switching_profile) {
@@ -2262,8 +2682,8 @@ bool ExtractApkToVersionProfile(const std::filesystem::path& apk_path,
             cfg.userdata_dir = dst_ud.string();
             cfg.work_bins_dir = dst_abi.string();
             if (is_prr) {
+                // Project Resurrection downloads its own assets into its isolated userdata/.depot.
                 cfg.readonly_files_dir.clear();
-                cfg.online_mode = true;
             } else if (!prev_saved_ro.empty() && _stricmp(pending_ro.c_str(), prev_saved_ro.c_str()) == 0) {
                 // Do not carry another version's data folder over to a brand new profile.
                 cfg.readonly_files_dir.clear();
@@ -2275,25 +2695,28 @@ bool ExtractApkToVersionProfile(const std::filesystem::path& apk_path,
         cfg.active_version = profile_id;
         cfg.userdata_dir = dst_ud.string();
         cfg.work_bins_dir = dst_abi.string();
-        if (is_prr && cfg.readonly_files_dir.empty()) {
-            cfg.online_mode = true;
-        }
     }
 
     cfg.apk_path = apk_path.string();
-    if (is_prr) {
-        cfg.online_mode = true;
-    }
+
+    // PRR (issue #1223, V4): mark the folders the port just made, while they hold only port
+    // files, so Delete version can remove them later (pc_port/docs/pc-clear-data.md).
+    MarkPortFolderIfOurs(PortWorkBinsRoot(dst_abi), PortFolderKind::WorkBins, dst_abi);
+    MarkPortFolderIfOurs(dst_ud, PortFolderKind::Userdata);
 
     std::string dep_st;
-    EnsureDepotOverlayConsistent(cfg.readonly_files_dir, cfg.userdata_dir, dep_st);
+    bool dep_cleared = false;
+    EnsureDepotOverlayConsistent(cfg.readonly_files_dir, cfg.userdata_dir, dep_st, &dep_cleared);
     std::string res_st;
     const bool res_ok = EnsureApkResExtracted(cfg.apk_path, cfg.readonly_files_dir, cfg.userdata_dir, res_st);
 
     SaveVersionProfileMeta(base_dir, profile_id, cfg);
+    MarkPortFolderIfOurs(ver_root, PortFolderKind::VersionRoot);  // PRR: V4, after profile.ini
     out_profile_id = profile_id;
 
     out_status = ext_status;
+    // PRR: V5 (issue #1223). Say so when the download cache was cleared.
+    if (dep_cleared) out_status += "\n" + dep_st;
     if (res_ok && !res_st.empty()) {
         out_status += "\n" + res_st;
     }

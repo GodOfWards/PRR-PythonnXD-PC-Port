@@ -1,8 +1,13 @@
 @echo off
 setlocal enabledelayedexpansion
 
-set "BUILD_DIR=d:\Real Racing 3\port\build"
-set "DIST_ROOT=d:\Real Racing 3\dist"
+rem PRR: changed by Project Resurrection (2026-11-30, issue #1223): paths come
+rem PRR: from this script's folder, no longer hard-coded on drive D:.
+rem PRR: dist\ stays next to port\, as before.
+set "PORT_DIR=%~dp0"
+set "PORT_DIR=%PORT_DIR:~0,-1%"
+set "BUILD_DIR=%PORT_DIR%\build"
+for %%d in ("%PORT_DIR%\..") do set "DIST_ROOT=%%~fd\dist"
 set "STAGE_DIR=%DIST_ROOT%\RealRacing3PC"
 set "ZIP_PATH=%DIST_ROOT%\RealRacing3-PC-Port-Win64.zip"
 
@@ -20,7 +25,7 @@ copy /y "%BUILD_DIR%\SDL2.dll" "%STAGE_DIR%\" >nul
 copy /y "%BUILD_DIR%\libEGL.dll" "%STAGE_DIR%\" >nul
 copy /y "%BUILD_DIR%\libGLESv2.dll" "%STAGE_DIR%\" >nul
 copy /y "%BUILD_DIR%\d3dcompiler_47.dll" "%STAGE_DIR%\" >nul
-copy /y "d:\Real Racing 3\port\README_DIST.txt" "%STAGE_DIR%\README.txt" >nul
+copy /y "%PORT_DIR%\README_DIST.txt" "%STAGE_DIR%\README.txt" >nul
 
 > "%STAGE_DIR%\rr3_pc.ini" (
     echo [display]

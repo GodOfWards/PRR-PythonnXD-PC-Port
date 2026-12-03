@@ -82,6 +82,8 @@ target_link_libraries(rr3_config_lib PUBLIC
     zlibstatic
     bcrypt
     winhttp
+    shell32  # PRR: SHGetKnownFolderPath for "Clear data" (V4)
+    ole32    # PRR: CoTaskMemFree (V4)
 )
 
 # ---- Core CPU + ELF Loader library ----
@@ -211,6 +213,10 @@ if(MSVC)
     target_link_options(rr3_pc PRIVATE /ENTRY:mainCRTStartup)
 endif()
 
+# PRR: depot-cache stamp test (issue #1223, V5): plain C++, no dependencies.
+add_executable(test_depot_stamp tests/test_depot_stamp.cpp)
+target_include_directories(test_depot_stamp PRIVATE src)
+
 # ---- Task 7 Input (Virtual Gamepads + Keyboard Ramp), Resize & Dist Tools Test ----
 add_executable(test_input_resize
     tests/test_input_resize.cpp
@@ -224,3 +230,23 @@ target_link_libraries(test_input_resize PRIVATE
     dwrite
 )
 target_compile_definitions(test_input_resize PRIVATE SDL_MAIN_HANDLED)
+
+# ---- PRR: "Clear data" target checks (V4, pc_port/docs/pc-clear-data.md) ----
+add_executable(test_clear_data tests/test_clear_data.cpp)
+target_link_libraries(test_clear_data PRIVATE rr3_config_lib)
+
+# ---- PRR: version folders (upstream 1.3.1, issue #1223): plain C++, no dependencies ----
+add_executable(test_version_profiles tests/test_version_profiles.cpp)
+target_include_directories(test_version_profiles PRIVATE src)
+
+# ---- PRR: stack canary values (X5, pc_port/docs/pc-stack-canary.md): plain C++, no dependencies ----
+add_executable(test_stack_canary tests/test_stack_canary.cpp)
+target_include_directories(test_stack_canary PRIVATE src)
+
+# ---- PRR: Extract's lib folder, copy before delete (X2, pc_port/docs/pc-extract-copy-first.md): plain C++ ----
+add_executable(test_abi_swap tests/test_abi_swap.cpp)
+target_include_directories(test_abi_swap PRIVATE src)
+
+# ---- PRR: bionic-sized libc shims, scanf %p and localeconv (X7, X8; pc_port/docs/pc-libc-sizes.md): plain C++ ----
+add_executable(test_libc_compat tests/test_libc_compat.cpp)
+target_include_directories(test_libc_compat PRIVATE src)

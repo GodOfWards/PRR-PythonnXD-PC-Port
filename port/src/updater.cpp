@@ -399,6 +399,10 @@ ReleaseInfo ParseLatestReleaseJson(const std::string& json_text, const std::stri
 ReleaseInfo CheckForUpdates(const std::string& current_version, const std::string& repo_slug) {
     ReleaseInfo info;
     info.current_version = StripLeadingV(current_version);
+    if (!kUpdaterEnabled) {  // PRR: updater off (config.h)
+        info.error = "Updates are turned off in this build.";
+        return info;
+    }
 
     HINTERNET h_sess = OpenHttpSession("RealRacing3-PC-Port/" + info.current_version);
     if (!h_sess) {
@@ -470,6 +474,10 @@ bool DownloadFileWithProgress(const std::string& url,
                               const std::function<void(uint64_t downloaded, uint64_t total)>& on_progress,
                               std::atomic<bool>* cancel_flag,
                               std::string& out_error) {
+    if (!kUpdaterEnabled) {  // PRR: updater off (config.h)
+        out_error = "Updates are turned off in this build.";
+        return false;
+    }
     if (!IsTrustedGithubUrl(url)) {
         out_error = "Blocked untrusted download URL.";
         return false;
@@ -763,6 +771,10 @@ bool LaunchUpdateApplyHelper(const std::filesystem::path& staging_dir,
                              const std::filesystem::path& zip_path,
                              const std::filesystem::path& install_dir,
                              std::string& out_error) {
+    if (!kUpdaterEnabled) {  // PRR: updater off (config.h)
+        out_error = "Updates are turned off in this build.";
+        return false;
+    }
     const auto script_path = install_dir / "_apply_update.cmd";
     const DWORD pid = GetCurrentProcessId();
 

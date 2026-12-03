@@ -55,14 +55,49 @@ bool EnsureApkResExtracted(const std::filesystem::path& apk_path,
 
 // Clears stale userdata/.depot cache files when the user switches to a different readonly data folder
 // or RR3 build (never touches userdata/doc saves, and preserves userdata/.depot when no readonly .depot exists).
+// PRR: V5 (issue #1223). Clears only when the data folder's own cache build id or cache-list size differs
+// from the stamp written when the cache was made (prr_depot_stamp.h); what the game writes into
+// userdata/.depot never triggers it. *out_cleared (optional) tells the caller to show a note.
 bool EnsureDepotOverlayConsistent(const std::filesystem::path& readonly_files_dir,
                                   const std::filesystem::path& userdata_dir,
-                                  std::string& out_status);
+                                  std::string& out_status,
+                                  bool* out_cleared = nullptr);
 
-// Deletes the runtime userdata and work_bins folders safely (refuses to touch readonly_files_dir or root paths).
+// PRR: "Clear data" (V4 fix, pc_port/docs/pc-clear-data.md).
+// Folders "Clear data" must never delete, nor delete a folder that contains them.
+struct ClearDataGuard {
+    std::vector<std::filesystem::path> keep;  // exe/base/ini folders, APK file and folder, data folder, shell folders
+    std::filesystem::path data_dir;           // readonly_files_dir: nothing inside it is deleted either
+    std::filesystem::path default_userdata;   // <base>\userdata: older unmarked installs are accepted only here
+                                              // (PRR, issue #1223: <base>\versions\<id>\userdata for a version)
+};
+
+struct ClearDataTarget {
+    std::filesystem::path path;
+    std::string label;  // "userdata", "work_bins" or "version folder"
+    std::string how;    // why it is accepted (marker, port files only, older default folder)
+};
+
+// PRR: the real guard: GetExecutableDir, the default base and ini folders, cfg's APK and data
+// folder, and the user's home and known shell folders (SHGetKnownFolderPath).
+ClearDataGuard MakeClearDataGuard(const PcConfig& cfg);
+
+// PRR: works out what "Clear data" would delete: userdata_dir, and the work_bins root
+// (work_bins_dir, or two levels up when it ends in lib\arm64-v8a; no searching). A folder is
+// accepted only when it carries the port's marker, holds only port files, or is the default
+// userdata of an older install. Any refusal fails the whole call (empty out_targets).
+bool ResolveClearTargets(const std::filesystem::path& userdata_dir,
+                         const std::filesystem::path& work_bins_dir,
+                         const ClearDataGuard& guard,
+                         std::vector<ClearDataTarget>& out_targets,
+                         std::string& out_status);
+
+// PRR: checks the targets (as above), zips userdata\doc to backup_dir\prr_clear_backup_<time>.zip
+// and checks the zip, then deletes. Nothing is deleted when a check or the backup fails.
 bool ClearPortRuntimeFolders(const std::filesystem::path& userdata_dir,
                              const std::filesystem::path& work_bins_dir,
-                             const std::filesystem::path& readonly_files_dir,
+                             const ClearDataGuard& guard,
+                             const std::filesystem::path& backup_dir,
                              std::string& out_status);
 
 struct GameDataStatus {
@@ -124,16 +159,28 @@ struct VersionProfileInfo {
 std::vector<VersionProfileInfo> ListVersionProfiles(const std::filesystem::path& base_dir);
 
 // Writes apk_path, readonly_files_dir, and online_mode into the profile's profile.ini.
+// PRR (issue #1223): online_mode there is a record of the last choice, never applied as "on".
 bool SaveVersionProfileMeta(const std::filesystem::path& base_dir,
                             const std::string& profile_id,
                             const PcConfig& cfg);
 
 // Switches cfg to profile_id ("" = legacy root) and loads saved profile metadata.
+// PRR (issue #1223, S1): a profile.ini can turn Online mode off but never on. When it records
+// online_mode=true and Online mode is off, *out_wants_online is set so the launcher can ask the
+// player. Returns false (cfg unchanged) for an id IsSafeVersionProfileId refuses.
 bool LoadVersionProfileMeta(const std::filesystem::path& base_dir,
                             const std::string& profile_id,
-                            PcConfig& cfg);
+                            PcConfig& cfg,
+                            bool* out_wants_online = nullptr);
+
+// PRR (issue #1223): the folder name versions/<id> a typed name gives, as CreateVersionProfile
+// uses it. False with a reason for an empty name, no letter or digit, or a Windows device name.
+bool VersionProfileIdFromName(const std::string& raw_name,
+                              std::string& out_id,
+                              std::string& out_error);
 
 // Creates a new empty version folder under versions/<id>/ and switches cfg to it.
+// PRR (issue #1223, V4): the folders it makes carry the port's marker.
 bool CreateVersionProfile(const std::filesystem::path& base_dir,
                           const std::string& raw_name,
                           PcConfig& cfg,
@@ -141,13 +188,19 @@ bool CreateVersionProfile(const std::filesystem::path& base_dir,
                           std::string& out_status);
 
 // Deletes one version folder, or legacy userdata and work_bins when profile_id is empty.
+// PRR (issue #1223, V4): goes through the same checks as Clear data (ResolveClearTargets on the
+// folder's userdata and work_bins, plus the version folder itself: marker or only port entries,
+// no link, inside <base>\versions, no protected folder inside it) and backs up userdata\doc to
+// backup_dir first. Nothing is deleted when a check or the backup fails.
 bool DeleteVersionProfile(const std::filesystem::path& base_dir,
                           const std::string& profile_id,
-                          const std::filesystem::path& readonly_files_dir,
+                          const ClearDataGuard& guard,
+                          const std::filesystem::path& backup_dir,
                           std::string& out_status);
 
 // Extracts an APK into the active empty/matching version folder (or a new auto-named folder under versions/)
 // without modifying any other version's saved metadata.
+// PRR (issue #1223, S1): never turns Online mode on; the launcher asks after extraction.
 bool ExtractApkToVersionProfile(const std::filesystem::path& apk_path,
                                 const std::filesystem::path& base_dir,
                                 PcConfig& cfg,

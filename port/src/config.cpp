@@ -93,15 +93,9 @@ void ApplyPortableDefaultPaths(PcConfig& cfg) {
     };
 
     if (!cfg.active_version.empty()) {
-        // Guard against unsafe path traversal in active_version
-        bool safe = (cfg.active_version != "." && cfg.active_version != "..");
-        for (char c : cfg.active_version) {
-            if (c == '/' || c == '\\' || c == ':' || c == '*' || c == '?' ||
-                c == '"' || c == '<' || c == '>' || c == '|') {
-                safe = false;
-                break;
-            }
-        }
+        // PRR (issue #1223): only the folder names the port itself makes. Upstream's check let
+        // through device names (CON, NUL), trailing dots and spaces, and control characters.
+        const bool safe = IsSafeVersionProfileId(cfg.active_version);
         if (safe) {
             const auto ver_root = (base_dir / "versions" / cfg.active_version).lexically_normal();
             cfg.userdata_dir = (ver_root / "userdata").lexically_normal().string();

@@ -895,20 +895,14 @@ struct NewVersionPopupState {
         auto not_sp = [](unsigned char c) { return c > ' '; };
         raw.erase(raw.begin(), std::find_if(raw.begin(), raw.end(), not_sp));
         raw.erase(std::find_if(raw.rbegin(), raw.rend(), not_sp).base(), raw.end());
-        bool has_alnum = false;
-        for (unsigned char c : raw) {
-            if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) {
-                has_alnum = true;
-                break;
-            }
-        }
-        if (raw.empty() || !has_alnum) {
-            error_text = L"Type a name using letters or numbers.";
+        // PRR (issue #1223): the same check as CreateVersionProfile (device names refused).
+        std::string id, why;
+        if (!VersionProfileIdFromName(raw, id, why)) {
+            error_text = Utf8ToWide(why);
             InvalidateRect(hwnd, nullptr, FALSE);
             SetFocus(ed_name);
             return false;
         }
-        std::string id = SanitizeVersionProfileId(raw);
         std::error_code ec;
         if (std::filesystem::exists(GetPortBaseDir() / "versions" / id, ec)) {
             error_text = L"versions/" + Utf8ToWide(id) + L" already exists.";
@@ -999,9 +993,12 @@ struct NewVersionPopupState {
                     break;
                 }
             }
-            std::wstring prev = has_alnum
-                                    ? (L"Folder: versions/" + Utf8ToWide(SanitizeVersionProfileId(cur)))
-                                    : L"e.g. Project Resurrection, RR3 7.6.0, My Mod";
+            // PRR (issue #1223): preview the folder CreateVersionProfile will make, or why not.
+            std::string prev_id, prev_why;
+            const bool prev_ok = has_alnum && VersionProfileIdFromName(cur, prev_id, prev_why);
+            std::wstring prev = prev_ok ? (L"Folder: versions/" + Utf8ToWide(prev_id))
+                                : has_alnum ? Utf8ToWide(prev_why)
+                                            : L"e.g. Project Resurrection, RR3 7.6.0, My Mod";
             g.DrawString(prev.c_str(), -1, has_alnum ? &f_mono : &f_sub,
                          Gdiplus::RectF(Sf(20.0f), Sf(116.0f), Sf(340.0f), Sf(20.0f)), &sf_left, &br_sec);
         }
@@ -1830,6 +1827,7 @@ public:
     }
 
     void StartUpdateCheckAsync(bool manual) {
+        if (!kUpdaterEnabled) return;  // PRR: updater off (config.h)
         if (update_checking || !hwnd) return;
         update_checking = true;
         update_status_line = L"v" + Utf8ToWide(effective_version) + L" · Checking...";
@@ -1851,6 +1849,7 @@ public:
     }
 
     void OpenUpdateDialog(bool auto_start) {
+        if (!kUpdaterEnabled) return;  // PRR: updater off (config.h)
         if (!latest_release.update_available) return;
         UpdatePopupResult res = ShowUpdatePopup(hwnd, hinst, dpi, latest_release,
                                                 auto_start, update_popup_screenshot);
@@ -1925,7 +1924,7 @@ public:
             std::error_code ec;
             if (cfg.active_version.empty()) {
                 const auto leg_ud = base / "userdata";
-                const auto leg_meta = leg_ud / "profile.ini";
+                const auto leg_meta = base / "profile.ini";  // PRR: S4, LegacyProfileIniPath
                 if (std::filesystem::is_directory(leg_ud, ec) && !std::filesystem::exists(leg_meta, ec)) {
                     SaveVersionProfileMeta(base, "", cfg);
                 }
@@ -1972,6 +1971,36 @@ public:
             cur.work_bins_dir = cfg.work_bins_dir;
             version_profiles.insert(version_profiles.begin(), std::move(cur));
             version_idx = 0;
+        }
+    }
+
+    // PRR (issue #1223, S1; pc_port/docs/pc-online-safety.md): upstream 1.3.1 stores online_mode
+    // per version in profile.ini and applied it on switch. A value read from a file never turns
+    // Online mode on: when the version was last used online, the player is asked (default No).
+    void AskOnlineForProfile(const std::string& name) {
+        if (cfg.online_mode) return;
+        std::wstring q = L"The version "" + Utf8ToWide(name) +
+                         L"" was last used with Online mode on.
+
+"
+                         L"Turn on Online mode now?
+
+"
+                         L"Online mode connects to the internet: game servers and "
+                         L"downloads. Offline, the game makes no network connection.
+
+"
+                         L"You can change this any time with the Online mode switch (Graphics tab).";
+        int ans = MessageBoxW(hwnd, q.c_str(), L"Online mode", MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION);
+        if (ans == IDYES) {
+            cfg.online_mode = true;
+            sp_online_mode.target = 1.0f;
+            SaveConfig(config_path, cfg);
+            SaveVersionProfileMeta(GetPortBaseDir(), cfg.active_version, cfg);  // "" = legacy profile.ini
+            StartAnimTimer();
+            SetToast(L"Online mode on", kColGreen);
+        } else {
+            SetToast(L"Online mode stays off (Graphics tab)");
         }
     }
 
@@ -2693,16 +2722,21 @@ public:
             std::wstring ust = update_status_line.empty()
                                    ? (L"v" + Utf8ToWide(effective_version))
                                    : update_status_line;
+            if (!kUpdaterEnabled) {  // PRR: updater off (config.h)
+                ust = L"v" + Utf8ToWide(effective_version) + L" · Updater off in this build";
+            }
             Gdiplus::SolidBrush br_ust(ToGdip(latest_release.update_available ? (pal.alt ? kAltCrimson : kColAmber) : pal.card_sub));
-            draw_txt(kContentX + 16, 499, 224, 18, ust.c_str(), f_sub, br_ust);
+            draw_txt(kContentX + 16, 499, kUpdaterEnabled ? 224 : 480, 18, ust.c_str(), f_sub, br_ust);
 
-            draw_txt(kContentX + 248, 468, 88, 62, L"Auto-update", f_sub, pal.alt ? br_card_txt : br_sec, &sf_right);
-            DrawToggleSwitch(g, kContentX + 346, 487, sp_auto_update.val, HitKind::ToggleAutoUpdate);
+            if (kUpdaterEnabled) {  // PRR: no update controls when the updater is off
+                draw_txt(kContentX + 248, 468, 88, 62, L"Auto-update", f_sub, pal.alt ? br_card_txt : br_sec, &sf_right);
+                DrawToggleSwitch(g, kContentX + 346, 487, sp_auto_update.val, HitKind::ToggleAutoUpdate);
 
-            const wchar_t* chk_lbl = update_checking ? L"Checking..."
-                                                     : (latest_release.update_available ? L"Update" : L"Check now");
-            DrawButton(g, f_sub_semi, kContentX + 412, 483, 100, 32, chk_lbl,
-                       HitKind::BtnCheckUpdate, 0, false, latest_release.update_available);
+                const wchar_t* chk_lbl = update_checking ? L"Checking..."
+                                                         : (latest_release.update_available ? L"Update" : L"Check now");
+                DrawButton(g, f_sub_semi, kContentX + 412, 483, 100, 32, chk_lbl,
+                           HitKind::BtnCheckUpdate, 0, false, latest_release.update_available);
+            }
         } else {
             // Pane 4: About (y=68..528)
             // Card 1: Project info + GitHub & Buy Me a Coffee links (y=68..194)
@@ -2871,12 +2905,18 @@ public:
                     if (!cfg.active_version.empty() || std::filesystem::is_directory(base / "userdata", ec)) {
                         SaveVersionProfileMeta(base, cfg.active_version, cfg);
                     }
-                    LoadVersionProfileMeta(base, version_profiles[pick].id, cfg);
+                    bool wants_online = false;
+                    if (!LoadVersionProfileMeta(base, version_profiles[pick].id, cfg, &wants_online)) {
+                        SetToast(L"Unsafe version folder name", kColRed);  // PRR: IsSafeVersionProfileId
+                        break;
+                    }
                     version_idx = pick;
                     sp_online_mode.target = cfg.online_mode ? 1.0f : 0.0f;
                     PopulateEditsFromConfig();
                     SaveConfig(config_path, cfg);
                     SetToast(L"Switched to " + Utf8ToWide(version_profiles[pick].display_name), kColGreen);
+                    // PRR (issue #1223, S1): profile.ini never turns Online mode on by itself; ask.
+                    if (wants_online) AskOnlineForProfile(version_profiles[pick].display_name);
                     StartAnimTimer();
                 }
                 break;
@@ -3019,11 +3059,37 @@ public:
                 }
                 RefreshVersionProfiles();
                 sp_online_mode.target = cfg.online_mode ? 1.0f : 0.0f;
-                PopulateEditsFromConfig();
+                PopulateEditsFromConfig();  // also refreshes data_status (PRR: read below)
                 if (ok) {
+                    // PRR: online mode is never switched on without the player
+                    // choosing it (issue #1223, S1; pc_port/docs/pc-online-safety.md).
+                    // Upstream turns it on by itself for a Project Resurrection lib
+                    // (ExtractApkToVersionProfile, removed there); we ask instead (below).
                     SaveConfig(config_path, cfg);
                     SetToast(L"Ready: " + Utf8ToWide(profile_id), kColGreen);
                     MessageBoxW(hwnd, Utf8ToWide(st).c_str(), L"APK unpacked", MB_OK | MB_ICONINFORMATION);
+                    if ((data_status.is_project_resurrection || data_status.is_patched_14_0_1) &&
+                        !cfg.online_mode) {  // PRR: ask, default No
+                        int ans = MessageBoxW(hwnd,
+                            L"This game lib can play online.\n\n"
+                            L"Turn on Online mode now?\n\n"
+                            L"Online mode connects to the internet: game servers and "
+                            L"downloads. Offline, the game makes no network connection.\n\n"
+                            L"You can change this any time with the Online mode switch (Graphics tab).",
+                            L"Online mode", MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION);
+                        if (ans == IDYES) {
+                            cfg.online_mode = true;
+                            sp_online_mode.target = 1.0f;
+                            SaveConfig(config_path, cfg);
+                            if (!cfg.active_version.empty()) {  // PRR: record the choice for this version
+                                SaveVersionProfileMeta(GetPortBaseDir(), cfg.active_version, cfg);
+                            }
+                            StartAnimTimer();
+                            SetToast(L"Online mode on", kColGreen);
+                        } else {
+                            SetToast(L"Online mode stays off (Graphics tab)");
+                        }
+                    }
                 } else {
                     SetToast(L"Couldn't unpack APK", kColRed);
                     MessageBoxW(hwnd, Utf8ToWide(st).c_str(), L"Couldn't unpack APK", MB_OK | MB_ICONERROR);
@@ -3040,10 +3106,24 @@ public:
                     if (NormalizeGameDataDir(dir, norm, st)) {
                         cfg.readonly_files_dir = norm.string();
                         SetWindowTextW(ed_data, norm.c_str());
+                        // PRR: V5 (issue #1223). The data folder changed: clear the download
+                        // cache now, with a note, if it was made for other data. The game's
+                        // start does the same check (main.cpp) for a path typed by hand.
+                        std::string dep_st;
+                        bool dep_cleared = false;
+                        EnsureDepotOverlayConsistent(cfg.readonly_files_dir, cfg.userdata_dir, dep_st, &dep_cleared);
                         SaveVersionProfileMeta(GetPortBaseDir(), cfg.active_version, cfg);
                         data_status = CheckGameDataStatus(cfg);
                         SaveConfig(config_path, cfg);
                         SetToast(L"Data folder set", kColGreen);
+                        if (dep_cleared) {
+                            MessageBoxW(hwnd,
+                                L"This data folder is different from the one the download cache was made for, "
+                                L"so the cache (userdata\\.depot) was cleared. Assets missing from the data "
+                                L"folder will be downloaded again in Online mode.\n\n"
+                                L"Your saves are kept.",
+                                L"Data folder", MB_OK | MB_ICONINFORMATION);
+                        }
                     } else {
                         SetToast(L"No .depot folder found", kColRed);
                         MessageBoxW(hwnd, Utf8ToWide(st).c_str(), L"Data folder", MB_OK | MB_ICONWARNING);
@@ -3052,36 +3132,57 @@ public:
                 break;
             }
             case HitKind::BtnOpenVersionDir: {
+                // PRR (issue #1223): open only a real folder the port names. Upstream created and
+                // opened any path; ShellExecute "open" on a file would run it.
+                const auto base = GetPortBaseDir();
+                if (!cfg.active_version.empty() && !IsSafeVersionProfileId(cfg.active_version)) {
+                    SetToast(L"Unsafe version folder name", kColRed);
+                    break;
+                }
                 std::filesystem::path dir = cfg.active_version.empty()
-                                                ? GetPortBaseDir()
-                                                : (GetPortBaseDir() / "versions" / cfg.active_version);
+                                                ? base
+                                                : (base / "versions" / cfg.active_version);
                 std::error_code ec;
                 std::filesystem::create_directories(dir, ec);
-                ShellExecuteW(hwnd, L"open", dir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                if (!std::filesystem::is_directory(dir, ec)) {
+                    SetToast(L"Version folder not found", kColRed);
+                    break;
+                }
+                ShellExecuteW(hwnd, L"explore", dir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
                 break;
             }
             case HitKind::BtnDeleteVersion: {
+                const auto base = GetPortBaseDir();
                 const std::string target_id = cfg.active_version;
                 const std::wstring target_disp = target_id.empty() ? L"Default (legacy)" : Utf8ToWide(target_id);
                 const std::filesystem::path target_root = target_id.empty()
-                                                              ? GetPortBaseDir()
-                                                              : (GetPortBaseDir() / "versions" / target_id);
+                                                              ? base
+                                                              : (base / "versions" / target_id);
+                // PRR: V4 fix (issue #1223, pc_port/docs/pc-clear-data.md). Upstream 1.3.1 replaced
+                // Clear data with Delete version; it takes the same checks and save backup.
+                const ClearDataGuard guard = MakeClearDataGuard(cfg);
+                const std::filesystem::path backup_dir = GetExecutableDir();
                 std::wstring msg =
                     L"Delete \"" + target_disp + L"\"?\n\n" +
                     (target_id.empty()
-                         ? (L"This removes:\n" + Utf8ToWide(cfg.userdata_dir) + L"\n" +
-                            (GetPortBaseDir() / "work_bins").wstring())
+                         ? (L"This removes:\n" + (base / "userdata").wstring() + L"\n" +
+                            (base / "work_bins").wstring())
                          : (L"This removes:\n" + target_root.wstring())) +
-                    L"\n\nYour other versions won't be touched. Export your save first if you want to keep it.";
+                    L"\n\nYour saves (userdata\\doc) are backed up first, to a zip in:\n" + backup_dir.wstring() +
+                    L"\nIf a folder check or the backup fails, nothing is deleted.\n\n"
+                    L"Your other versions won't be touched.";
                 int ans = MessageBoxW(hwnd, msg.c_str(), L"Delete version",
                                       MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2);
                 if (ans == IDYES) {
                     std::string st;
-                    bool ok = DeleteVersionProfile(GetPortBaseDir(), target_id, cfg.readonly_files_dir, st);
+                    bool ok = DeleteVersionProfile(base, target_id, guard, backup_dir, st);
+                    bool wants_online = false;
+                    std::string next_name;
                     if (ok) {
-                        auto remaining = ListVersionProfiles(GetPortBaseDir());
+                        auto remaining = ListVersionProfiles(base);
                         if (!remaining.empty()) {
-                            LoadVersionProfileMeta(GetPortBaseDir(), remaining.front().id, cfg);
+                            LoadVersionProfileMeta(base, remaining.front().id, cfg, &wants_online);
+                            next_name = remaining.front().display_name;
                         } else {
                             cfg.active_version.clear();
                             cfg.apk_path.clear();
@@ -3098,6 +3199,7 @@ public:
                     SetToast(ok ? L"Version deleted" : L"Delete failed", ok ? kColGreen : kColRed);
                     MessageBoxW(hwnd, Utf8ToWide(st).c_str(), ok ? L"Version deleted" : L"Delete failed",
                                 MB_OK | (ok ? MB_ICONINFORMATION : MB_ICONERROR));
+                    if (wants_online) AskOnlineForProfile(next_name);  // PRR: S1
                     StartAnimTimer();
                     InvalidateRect(hwnd, nullptr, FALSE);
                 }
@@ -3150,6 +3252,7 @@ public:
                 break;
             }
             case HitKind::ToggleAutoUpdate:
+                if (!kUpdaterEnabled) break;  // PRR: updater off (config.h)
                 cfg.auto_install_updates = !cfg.auto_install_updates;
                 sp_auto_update.target = cfg.auto_install_updates ? 1.0f : 0.0f;
                 dirty = true;
@@ -3228,8 +3331,20 @@ public:
                     SetToast(L"Set up your Android game files first", kColAmber);
                     break;
                 }
+                // PRR: ask, default No (issue #1223, S1). Upstream switched online
+                // mode on by itself here. This lib with no local .depot downloads
+                // game data online, so it can't start offline: No cancels Play.
                 if (data_status.is_project_resurrection && !data_status.has_depot && !cfg.online_mode) {
+                    int ans = MessageBoxW(hwnd,
+                        L"This Project Resurrection game lib downloads its game data online, "
+                        L"so it needs Online mode to start.\n\n"
+                        L"Turn on Online mode and play?\n\n"
+                        L"Online mode connects to the internet: game servers and downloads.\n\n"
+                        L"You can change this any time with the Online mode switch (Graphics tab).",
+                        L"Online mode", MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION);
+                    if (ans != IDYES) break;
                     cfg.online_mode = true;
+                    sp_online_mode.target = 1.0f;
                     if (!cfg.active_version.empty() || std::filesystem::is_directory(base / "userdata", ec)) {
                         SaveVersionProfileMeta(base, cfg.active_version, cfg);
                     }
