@@ -1926,6 +1926,9 @@ std::vector<VersionProfileInfo> ListVersionProfiles(const std::filesystem::path&
         leg.work_bins_dir = leg_wb;
         leg.is_legacy = true;
         leg.has_libs = std::filesystem::is_regular_file(leg_wb / "libRealRacing3.so", ec);
+        bool has_on = false;
+        ReadProfileIniFile(leg_ud / "profile.ini",
+                           leg.apk_path, leg.readonly_files_dir, leg.online_mode, has_on);
         list.push_back(std::move(leg));
     }
     return list;
@@ -1934,12 +1937,19 @@ std::vector<VersionProfileInfo> ListVersionProfiles(const std::filesystem::path&
 bool SaveVersionProfileMeta(const std::filesystem::path& base_dir,
                             const std::string& profile_id,
                             const PcConfig& cfg) {
-    if (profile_id.empty()) return true;
-    const std::string safe_id = SanitizeVersionProfileId(profile_id);
-    const auto root = base_dir / "versions" / safe_id;
     std::error_code ec;
-    std::filesystem::create_directories(root, ec);
-    std::ofstream out(root / "profile.ini", std::ios::trunc);
+    std::filesystem::path meta_path;
+    if (profile_id.empty()) {
+        const auto ud = base_dir / "userdata";
+        std::filesystem::create_directories(ud, ec);
+        meta_path = ud / "profile.ini";
+    } else {
+        const std::string safe_id = SanitizeVersionProfileId(profile_id);
+        const auto root = base_dir / "versions" / safe_id;
+        std::filesystem::create_directories(root, ec);
+        meta_path = root / "profile.ini";
+    }
+    std::ofstream out(meta_path, std::ios::trunc);
     if (!out.is_open()) return false;
     out << "apk_path=" << cfg.apk_path << "\n"
         << "readonly_files_dir=" << cfg.readonly_files_dir << "\n"
@@ -1950,30 +1960,94 @@ bool SaveVersionProfileMeta(const std::filesystem::path& base_dir,
 bool LoadVersionProfileMeta(const std::filesystem::path& base_dir,
                             const std::string& profile_id,
                             PcConfig& cfg) {
+    std::error_code ec;
+    std::filesystem::path meta_ini;
     if (profile_id.empty()) {
         cfg.active_version.clear();
         cfg.userdata_dir = (base_dir / "userdata").lexically_normal().string();
         cfg.work_bins_dir = (base_dir / "work_bins" / "lib" / "arm64-v8a").lexically_normal().string();
-        return true;
+        meta_ini = base_dir / "userdata" / "profile.ini";
+    } else {
+        const std::string safe_id = SanitizeVersionProfileId(profile_id);
+        const auto root = (base_dir / "versions" / safe_id).lexically_normal();
+        cfg.active_version = safe_id;
+        cfg.userdata_dir = (root / "userdata").lexically_normal().string();
+        cfg.work_bins_dir = (root / "work_bins" / "lib" / "arm64-v8a").lexically_normal().string();
+        meta_ini = root / "profile.ini";
     }
 
-    const std::string safe_id = SanitizeVersionProfileId(profile_id);
-    const auto root = (base_dir / "versions" / safe_id).lexically_normal();
-    cfg.active_version = safe_id;
-    cfg.userdata_dir = (root / "userdata").lexically_normal().string();
-    cfg.work_bins_dir = (root / "work_bins" / "lib" / "arm64-v8a").lexically_normal().string();
-
-    std::error_code ec;
-    const auto meta_ini = root / "profile.ini";
+    // Always replace path fields from this profile so paths from another version never carry over.
     if (std::filesystem::is_regular_file(meta_ini, ec)) {
         std::string apk, ro;
-        bool on = cfg.online_mode;
+        bool on = false;
         bool has_on = false;
         ReadProfileIniFile(meta_ini, apk, ro, on, has_on);
         cfg.apk_path = apk;
         cfg.readonly_files_dir = ro;
         if (has_on) cfg.online_mode = on;
+    } else {
+        cfg.apk_path.clear();
+        cfg.readonly_files_dir.clear();
+        cfg.online_mode = false;
     }
+    return true;
+}
+
+bool CreateVersionProfile(const std::filesystem::path& base_dir,
+                          const std::string& raw_name,
+                          PcConfig& cfg,
+                          std::string& out_profile_id,
+                          std::string& out_status) {
+    out_profile_id.clear();
+    const std::string trimmed = TrimAscii(raw_name);
+    if (trimmed.empty()) {
+        out_status = "Enter a version name.";
+        return false;
+    }
+    // Require at least one alphanumeric character in the input.
+    bool has_alnum = false;
+    for (unsigned char c : trimmed) {
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) {
+            has_alnum = true;
+            break;
+        }
+    }
+    if (!has_alnum) {
+        out_status = "Version name must include letters or numbers.";
+        return false;
+    }
+
+    const std::string safe_id = SanitizeVersionProfileId(trimmed);
+    const auto ver_root = (base_dir / "versions" / safe_id).lexically_normal();
+    std::error_code ec;
+    if (std::filesystem::exists(ver_root, ec)) {
+        out_status = "Version '" + safe_id + "' already exists.";
+        return false;
+    }
+
+    const auto ud = (ver_root / "userdata").lexically_normal();
+    const auto wb = (ver_root / "work_bins" / "lib" / "arm64-v8a").lexically_normal();
+    std::filesystem::create_directories(ud, ec);
+    if (ec) {
+        out_status = "Could not create version folder: " + ec.message();
+        return false;
+    }
+    std::filesystem::create_directories(wb, ec);
+    if (ec) {
+        out_status = "Could not create work_bins folder: " + ec.message();
+        return false;
+    }
+
+    cfg.active_version = safe_id;
+    cfg.userdata_dir = ud.string();
+    cfg.work_bins_dir = wb.string();
+    cfg.apk_path.clear();
+    cfg.readonly_files_dir.clear();
+    cfg.online_mode = false;
+    SaveVersionProfileMeta(base_dir, safe_id, cfg);
+
+    out_profile_id = safe_id;
+    out_status = "Created versions/" + safe_id + "/";
     return true;
 }
 
@@ -2041,13 +2115,39 @@ bool ExtractApkToVersionProfile(const std::filesystem::path& apk_path,
     }
 
     const auto staged_so = staging_arm64 / "libRealRacing3.so";
-    const std::string profile_id = SuggestVersionProfileId(apk_path, staged_so);
+    const std::string suggested_id = SuggestVersionProfileId(apk_path, staged_so);
     const bool is_prr = (ComputeFileSha256Hex(staged_so) != kExpectedRr3SoSha256) &&
                         IsProjectResurrectionSo(staged_so);
 
-    // Preserve previous active profile's metadata before switching away.
-    if (!cfg.active_version.empty() && cfg.active_version != profile_id) {
-        SaveVersionProfileMeta(base_dir, cfg.active_version, cfg);
+    // Choose target profile:
+    // - On legacy root (active_version empty): use auto-named versions/<suggested_id>/.
+    // - On an empty named profile (e.g. just created via New): extract straight into active_version.
+    // - On an already populated auto-named profile when extracting a different build: switch to
+    //   versions/<suggested_id>/ without touching the previous profile's profile.ini.
+    // - Otherwise (custom snapshot name or updating the same version): extract into active_version.
+    const std::string prev_active = cfg.active_version;
+    std::string prev_saved_apk;
+    std::string prev_saved_ro;
+    bool prev_saved_online = false;
+    bool prev_has_online = false;
+    if (!prev_active.empty()) {
+        ReadProfileIniFile(base_dir / "versions" / prev_active / "profile.ini",
+                           prev_saved_apk, prev_saved_ro, prev_saved_online, prev_has_online);
+    }
+
+    std::string profile_id = suggested_id;
+    if (!prev_active.empty()) {
+        const auto cur_so = base_dir / "versions" / prev_active / "work_bins" / "lib" / "arm64-v8a" / "libRealRacing3.so";
+        if (!std::filesystem::is_regular_file(cur_so, ec)) {
+            profile_id = prev_active;
+        } else {
+            const std::string prev_auto = SuggestVersionProfileId(prev_saved_apk, cur_so);
+            if (prev_active == prev_auto && suggested_id != prev_auto) {
+                profile_id = suggested_id;
+            } else {
+                profile_id = prev_active;
+            }
+        }
     }
 
     const auto ver_root = (base_dir / "versions" / profile_id).lexically_normal();
@@ -2068,19 +2168,36 @@ bool ExtractApkToVersionProfile(const std::filesystem::path& apk_path,
     }
     std::filesystem::remove_all(staging_root, ec);
 
-    const bool had_meta = std::filesystem::is_regular_file(ver_root / "profile.ini", ec);
-    if (had_meta && cfg.active_version != profile_id) {
-        LoadVersionProfileMeta(base_dir, profile_id, cfg);
+    // Never write back to prev_active's profile.ini here; cfg already holds the new APK path.
+    const bool switching_profile = (profile_id != prev_active);
+    const bool target_has_meta = std::filesystem::is_regular_file(ver_root / "profile.ini", ec);
+    if (switching_profile) {
+        const std::string pending_ro = cfg.readonly_files_dir;
+        if (target_has_meta) {
+            LoadVersionProfileMeta(base_dir, profile_id, cfg);
+        } else {
+            cfg.active_version = profile_id;
+            cfg.userdata_dir = dst_ud.string();
+            cfg.work_bins_dir = dst_arm64.string();
+            if (is_prr) {
+                cfg.readonly_files_dir.clear();
+                cfg.online_mode = true;
+            } else if (!prev_saved_ro.empty() && _stricmp(pending_ro.c_str(), prev_saved_ro.c_str()) == 0) {
+                // Do not carry another version's data folder over to a brand new profile.
+                cfg.readonly_files_dir.clear();
+            } else {
+                cfg.readonly_files_dir = pending_ro;
+            }
+        }
     } else {
         cfg.active_version = profile_id;
         cfg.userdata_dir = dst_ud.string();
         cfg.work_bins_dir = dst_arm64.string();
-        if (is_prr && !had_meta) {
-            // Project Resurrection downloads its own assets into its isolated userdata/.depot.
-            cfg.readonly_files_dir.clear();
+        if (is_prr && cfg.readonly_files_dir.empty()) {
             cfg.online_mode = true;
         }
     }
+
     cfg.apk_path = apk_path.string();
     if (is_prr) {
         cfg.online_mode = true;

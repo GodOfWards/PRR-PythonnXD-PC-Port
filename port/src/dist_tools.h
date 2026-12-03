@@ -122,15 +122,22 @@ struct VersionProfileInfo {
 // Lists version folders under <base_dir>/versions/* and the legacy root if present.
 std::vector<VersionProfileInfo> ListVersionProfiles(const std::filesystem::path& base_dir);
 
-// Writes apk_path, readonly_files_dir, and online_mode into versions/<id>/profile.ini.
+// Writes apk_path, readonly_files_dir, and online_mode into the profile's profile.ini.
 bool SaveVersionProfileMeta(const std::filesystem::path& base_dir,
                             const std::string& profile_id,
                             const PcConfig& cfg);
 
-// Switches cfg to profile_id ("" = legacy root) and loads saved profile metadata when present.
+// Switches cfg to profile_id ("" = legacy root) and loads saved profile metadata.
 bool LoadVersionProfileMeta(const std::filesystem::path& base_dir,
                             const std::string& profile_id,
                             PcConfig& cfg);
+
+// Creates a new empty version folder under versions/<id>/ and switches cfg to it.
+bool CreateVersionProfile(const std::filesystem::path& base_dir,
+                          const std::string& raw_name,
+                          PcConfig& cfg,
+                          std::string& out_profile_id,
+                          std::string& out_status);
 
 // Deletes one version folder, or legacy userdata and work_bins when profile_id is empty.
 bool DeleteVersionProfile(const std::filesystem::path& base_dir,
@@ -138,7 +145,8 @@ bool DeleteVersionProfile(const std::filesystem::path& base_dir,
                           const std::filesystem::path& readonly_files_dir,
                           std::string& out_status);
 
-// Extracts an APK into versions/<profile_id>/{userdata, work_bins} and switches cfg to it.
+// Extracts an APK into the active empty/matching version folder (or a new auto-named folder under versions/)
+// without modifying any other version's saved metadata.
 bool ExtractApkToVersionProfile(const std::filesystem::path& apk_path,
                                 const std::filesystem::path& base_dir,
                                 PcConfig& cfg,

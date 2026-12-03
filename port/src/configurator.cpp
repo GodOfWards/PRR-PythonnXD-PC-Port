@@ -264,6 +264,7 @@ enum class HitKind {
     ToggleDiscordRpc,
     KeyBind,
     BtnResetKeys,
+    BtnNewVersion,
     BtnOpenVersionDir,
     BtnDeleteVersion,
     BtnBrowseApk,
@@ -855,6 +856,358 @@ int ShowCustomDropdown(HWND owner, HINSTANCE hinst, UINT dpi, RECT anchor_client
     if (GetCapture() == popup) ReleaseCapture();
     DestroyWindow(popup);
     return st.chosen;
+}
+
+// Modal GDI+ dialog for creating a named version folder under versions/<name>/
+struct NewVersionPopupState {
+    HWND hwnd = nullptr;
+    HWND ed_name = nullptr;
+    HFONT h_font = nullptr;
+    HBRUSH h_br_input = nullptr;
+    UINT dpi = 96;
+    ThemePalette pal;
+    std::string result_name;
+    std::wstring error_text;
+    bool accepted = false;
+    bool closed = false;
+
+    enum class Btn { None, Cancel, Create };
+    struct Zone { RECT rc{}; Btn btn = Btn::None; };
+    std::vector<Zone> zones;
+    Btn hovered = Btn::None;
+    Btn pressed = Btn::None;
+
+    int S(int px) const { return MulDiv(px, static_cast<int>(dpi), 96); }
+    float Sf(float px) const { return px * static_cast<float>(dpi) / 96.0f; }
+
+    std::string ReadInput() const {
+        if (!ed_name) return {};
+        int len = GetWindowTextLengthW(ed_name);
+        if (len <= 0) return {};
+        std::wstring w(static_cast<size_t>(len) + 1, L'\0');
+        GetWindowTextW(ed_name, w.data(), len + 1);
+        w.resize(static_cast<size_t>(len));
+        return WideToUtf8(w);
+    }
+
+    bool TryAccept() {
+        std::string raw = ReadInput();
+        auto not_sp = [](unsigned char c) { return c > ' '; };
+        raw.erase(raw.begin(), std::find_if(raw.begin(), raw.end(), not_sp));
+        raw.erase(std::find_if(raw.rbegin(), raw.rend(), not_sp).base(), raw.end());
+        bool has_alnum = false;
+        for (unsigned char c : raw) {
+            if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) {
+                has_alnum = true;
+                break;
+            }
+        }
+        if (raw.empty() || !has_alnum) {
+            error_text = L"Enter a name using letters or numbers.";
+            InvalidateRect(hwnd, nullptr, FALSE);
+            SetFocus(ed_name);
+            return false;
+        }
+        std::string id = SanitizeVersionProfileId(raw);
+        std::error_code ec;
+        if (std::filesystem::exists(GetPortBaseDir() / "versions" / id, ec)) {
+            error_text = L"versions/" + Utf8ToWide(id) + L" already exists.";
+            InvalidateRect(hwnd, nullptr, FALSE);
+            SetFocus(ed_name);
+            return false;
+        }
+        result_name = raw;
+        accepted = true;
+        closed = true;
+        return true;
+    }
+
+    Btn HitTest(int mx, int my) const {
+        POINT pt{mx, my};
+        for (const auto& z : zones) {
+            if (PtInRect(&z.rc, pt)) return z.btn;
+        }
+        return Btn::None;
+    }
+
+    void Paint(HDC hdc) {
+        RECT rc{};
+        GetClientRect(hwnd, &rc);
+        int cw = rc.right - rc.left;
+        int ch = rc.bottom - rc.top;
+        if (cw <= 0 || ch <= 0) return;
+
+        HDC mdc = CreateCompatibleDC(hdc);
+        HBITMAP mbm = CreateCompatibleBitmap(hdc, cw, ch);
+        HGDIOBJ old = SelectObject(mdc, mbm);
+        zones.clear();
+
+        Gdiplus::Graphics g(mdc);
+        g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+        g.SetTextRenderingHint(Gdiplus::TextRenderingHintClearTypeGridFit);
+
+        Gdiplus::SolidBrush br_bg(ToGdip(pal.bg));
+        g.FillRectangle(&br_bg, 0, 0, cw, ch);
+
+        Gdiplus::FontFamily ff(L"Segoe UI");
+        Gdiplus::FontFamily ff_mono(L"Consolas");
+        Gdiplus::Font f_title(&ff, Sf(17.0f), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+        Gdiplus::Font f_sub(&ff, Sf(12.0f), Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+        Gdiplus::Font f_semi(&ff, Sf(13.0f), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+        Gdiplus::Font f_body(&ff, Sf(13.0f), Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+        Gdiplus::Font f_mono(&ff_mono, Sf(11.5f), Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+
+        Gdiplus::SolidBrush br_txt(ToGdip(pal.text));
+        Gdiplus::SolidBrush br_sec(ToGdip(pal.secondary));
+        Gdiplus::SolidBrush br_err(ToGdip(pal.alt ? kAltCrimson : kColRed));
+        Gdiplus::StringFormat sf_left;
+        sf_left.SetAlignment(Gdiplus::StringAlignmentNear);
+        sf_left.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+        sf_left.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
+        sf_left.SetTrimming(Gdiplus::StringTrimmingEllipsisCharacter);
+        Gdiplus::StringFormat sf_wrap;
+        sf_wrap.SetAlignment(Gdiplus::StringAlignmentNear);
+        sf_wrap.SetLineAlignment(Gdiplus::StringAlignmentNear);
+        Gdiplus::StringFormat sf_center;
+        sf_center.SetAlignment(Gdiplus::StringAlignmentCenter);
+        sf_center.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+
+        g.DrawString(L"New version", -1, &f_title,
+                     Gdiplus::RectF(Sf(20.0f), Sf(14.0f), Sf(340.0f), Sf(26.0f)), &sf_left, &br_txt);
+        g.DrawString(L"Create a separate folder under versions/ with its own saves, libraries, APK, and data folder.",
+                     -1, &f_sub,
+                     Gdiplus::RectF(Sf(20.0f), Sf(42.0f), Sf(340.0f), Sf(32.0f)), &sf_wrap, &br_sec);
+
+        // Input box shell (y=80..112)
+        {
+            Gdiplus::SolidBrush br_in(ToGdip(pal.raised));
+            Gdiplus::Pen bd_in(ToGdip(pal.accent, 220), 1.0f);
+            FillRoundRect(g, Sf(20.0f), Sf(80.0f), Sf(340.0f), Sf(32.0f), Sf(8.0f), br_in);
+            DrawRoundRect(g, Sf(20.0f), Sf(80.0f), Sf(340.0f), Sf(32.0f), Sf(8.0f), bd_in);
+        }
+
+        // Folder preview or validation error (y=118..136)
+        if (!error_text.empty()) {
+            g.DrawString(error_text.c_str(), -1, &f_sub,
+                         Gdiplus::RectF(Sf(20.0f), Sf(116.0f), Sf(340.0f), Sf(20.0f)), &sf_left, &br_err);
+        } else {
+            std::string cur = ReadInput();
+            bool has_alnum = false;
+            for (unsigned char c : cur) {
+                if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) {
+                    has_alnum = true;
+                    break;
+                }
+            }
+            std::wstring prev = has_alnum
+                                    ? (L"Folder: versions/" + Utf8ToWide(SanitizeVersionProfileId(cur)))
+                                    : L"Example: Project Resurrection, RR3 7.6.0, My Mod";
+            g.DrawString(prev.c_str(), -1, has_alnum ? &f_mono : &f_sub,
+                         Gdiplus::RectF(Sf(20.0f), Sf(116.0f), Sf(340.0f), Sf(20.0f)), &sf_left, &br_sec);
+        }
+
+        // Buttons (y=144..176)
+        auto draw_btn = [&](int x, int y, int w, int h, const wchar_t* txt, Btn b, bool primary) {
+            zones.push_back({{S(x), S(y), S(x + w), S(y + h)}, b});
+            bool hov = (hovered == b);
+            bool prs = (pressed == b);
+            COLORREF bg = primary ? (prs ? pal.primary_press : (hov ? pal.primary_hov : pal.primary_bg))
+                                  : (prs ? pal.raised_press : (hov ? pal.raised_hov : pal.raised));
+            COLORREF fg = primary ? pal.primary_fg : pal.ctrl_text;
+            Gdiplus::SolidBrush br(ToGdip(bg));
+            FillRoundRect(g, Sf(static_cast<float>(x)), Sf(static_cast<float>(y)),
+                          Sf(static_cast<float>(w)), Sf(static_cast<float>(h)), Sf(8.0f), br);
+            if (!primary) {
+                Gdiplus::Pen bd(ToGdip(pal.border_col, hov ? pal.border_hov_alpha : pal.border_alpha), 1.0f);
+                DrawRoundRect(g, Sf(static_cast<float>(x)), Sf(static_cast<float>(y)),
+                              Sf(static_cast<float>(w)), Sf(static_cast<float>(h)), Sf(8.0f), bd);
+            }
+            Gdiplus::SolidBrush tb(ToGdip(fg));
+            g.DrawString(txt, -1, primary ? &f_semi : &f_body,
+                         Gdiplus::RectF(Sf(static_cast<float>(x)), Sf(static_cast<float>(y)),
+                                        Sf(static_cast<float>(w)), Sf(static_cast<float>(h))),
+                         &sf_center, &tb);
+        };
+        draw_btn(184, 144, 82, 32, L"Cancel", Btn::Cancel, false);
+        draw_btn(274, 144, 86, 32, L"Create", Btn::Create, true);
+
+        BitBlt(hdc, 0, 0, cw, ch, mdc, 0, 0, SRCCOPY);
+        SelectObject(mdc, old);
+        DeleteObject(mbm);
+        DeleteDC(mdc);
+    }
+
+    static LRESULT CALLBACK Proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+        auto* st = reinterpret_cast<NewVersionPopupState*>(GetWindowLongPtrW(h, GWLP_USERDATA));
+        if (msg == WM_NCCREATE) {
+            st = static_cast<NewVersionPopupState*>(reinterpret_cast<CREATESTRUCTW*>(lp)->lpCreateParams);
+            SetWindowLongPtrW(h, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(st));
+            st->hwnd = h;
+            return TRUE;
+        }
+        if (!st) return DefWindowProcW(h, msg, wp, lp);
+
+        switch (msg) {
+            case WM_CREATE: {
+                BOOL dark = st->pal.alt ? FALSE : TRUE;
+                DwmSetWindowAttribute(h, 20, &dark, sizeof(dark));
+                COLORREF cap = st->pal.caption;
+                DwmSetWindowAttribute(h, 35, &cap, sizeof(cap));
+                COLORREF ctxt = st->pal.alt ? kAltNavy : kColText;
+                DwmSetWindowAttribute(h, 36, &ctxt, sizeof(ctxt));
+
+                LOGFONTW lf{};
+                lf.lfHeight = -st->S(13);
+                lf.lfWeight = FW_NORMAL;
+                lf.lfQuality = CLEARTYPE_QUALITY;
+                wcscpy_s(lf.lfFaceName, L"Segoe UI");
+                st->h_font = CreateFontIndirectW(&lf);
+                st->h_br_input = CreateSolidBrush(st->pal.raised);
+
+                st->ed_name = CreateWindowExW(
+                    0, WC_EDITW, L"", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | WS_TABSTOP,
+                    st->S(28), st->S(87), st->S(324), st->S(18),
+                    h, reinterpret_cast<HMENU>(static_cast<INT_PTR>(4001)),
+                    GetModuleHandleW(nullptr), nullptr);
+                SendMessageW(st->ed_name, WM_SETFONT, reinterpret_cast<WPARAM>(st->h_font), TRUE);
+                SendMessageW(st->ed_name, EM_SETLIMITTEXT, 48, 0);
+                SetFocus(st->ed_name);
+                return 0;
+            }
+            case WM_COMMAND:
+                if (LOWORD(wp) == 4001 && HIWORD(wp) == EN_CHANGE) {
+                    st->error_text.clear();
+                    InvalidateRect(h, nullptr, FALSE);
+                }
+                return 0;
+            case WM_CTLCOLOREDIT: {
+                HDC hdc = reinterpret_cast<HDC>(wp);
+                SetTextColor(hdc, st->pal.ctrl_text);
+                SetBkColor(hdc, st->pal.raised);
+                return reinterpret_cast<LRESULT>(st->h_br_input);
+            }
+            case WM_ERASEBKGND:
+                return 1;
+            case WM_PAINT: {
+                PAINTSTRUCT ps{};
+                HDC hdc = BeginPaint(h, &ps);
+                st->Paint(hdc);
+                EndPaint(h, &ps);
+                return 0;
+            }
+            case WM_MOUSEMOVE: {
+                Btn nb = st->HitTest(GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
+                if (nb != st->hovered) {
+                    st->hovered = nb;
+                    InvalidateRect(h, nullptr, FALSE);
+                }
+                SetCursor(LoadCursorW(nullptr, nb != Btn::None ? IDC_HAND : IDC_ARROW));
+                TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, h, 0};
+                TrackMouseEvent(&tme);
+                return 0;
+            }
+            case WM_MOUSELEAVE:
+                if (st->hovered != Btn::None) {
+                    st->hovered = Btn::None;
+                    InvalidateRect(h, nullptr, FALSE);
+                }
+                return 0;
+            case WM_LBUTTONDOWN:
+                st->pressed = st->HitTest(GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
+                if (st->pressed != Btn::None) {
+                    SetCapture(h);
+                    InvalidateRect(h, nullptr, FALSE);
+                }
+                return 0;
+            case WM_LBUTTONUP: {
+                Btn pb = st->pressed;
+                st->pressed = Btn::None;
+                if (GetCapture() == h) ReleaseCapture();
+                Btn hb = st->HitTest(GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
+                if (pb != Btn::None && pb == hb) {
+                    if (pb == Btn::Create) st->TryAccept();
+                    else if (pb == Btn::Cancel) st->closed = true;
+                }
+                InvalidateRect(h, nullptr, FALSE);
+                return 0;
+            }
+            case WM_CLOSE:
+                st->closed = true;
+                return 0;
+            case WM_DESTROY:
+                if (st->h_font) { DeleteObject(st->h_font); st->h_font = nullptr; }
+                if (st->h_br_input) { DeleteObject(st->h_br_input); st->h_br_input = nullptr; }
+                return 0;
+        }
+        return DefWindowProcW(h, msg, wp, lp);
+    }
+};
+
+bool ShowNewVersionPopup(HWND owner, HINSTANCE hinst, UINT dpi, const ThemePalette& pal, std::string& out_name) {
+    out_name.clear();
+    static bool registered = false;
+    if (!registered) {
+        WNDCLASSEXW wc{};
+        wc.cbSize = sizeof(wc);
+        wc.style = CS_HREDRAW | CS_VREDRAW;
+        wc.lpfnWndProc = NewVersionPopupState::Proc;
+        wc.hInstance = hinst;
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        wc.lpszClassName = L"RR3NewVersionPopupWnd";
+        RegisterClassExW(&wc);
+        registered = true;
+    }
+
+    NewVersionPopupState st;
+    st.dpi = dpi;
+    st.pal = pal;
+
+    DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
+    RECT rc{0, 0, st.S(380), st.S(192)};
+    AdjustWindowRectEx(&rc, style, FALSE, 0);
+    int w = rc.right - rc.left;
+    int h = rc.bottom - rc.top;
+
+    RECT orc{};
+    GetWindowRect(owner, &orc);
+    int x = orc.left + ((orc.right - orc.left) - w) / 2;
+    int y = orc.top + ((orc.bottom - orc.top) - h) / 2;
+
+    EnableWindow(owner, FALSE);
+    HWND dlg = CreateWindowExW(WS_EX_DLGMODALFRAME, L"RR3NewVersionPopupWnd", L"New Version",
+                               style, x, y, w, h, owner, nullptr, hinst, &st);
+    if (!dlg) {
+        EnableWindow(owner, TRUE);
+        return false;
+    }
+    ShowWindow(dlg, SW_SHOWNORMAL);
+    UpdateWindow(dlg);
+    if (st.ed_name) SetFocus(st.ed_name);
+
+    MSG msg{};
+    while (!st.closed && GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        if (msg.message == WM_KEYDOWN) {
+            if (msg.wParam == VK_RETURN) {
+                st.TryAccept();
+                continue;
+            }
+            if (msg.wParam == VK_ESCAPE) {
+                st.closed = true;
+                continue;
+            }
+        }
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+
+    DestroyWindow(dlg);
+    EnableWindow(owner, TRUE);
+    SetForegroundWindow(owner);
+    if (st.accepted) {
+        out_name = st.result_name;
+        return true;
+    }
+    return false;
 }
 
 // GDI+ update popup (download, progress bar, install, self-replace)
@@ -1565,6 +1918,25 @@ public:
         ed_apk  = mk_edit(IDC_EDIT_APK,  358, 156, 232, 18, h_ui_font);
         ed_data = mk_edit(IDC_EDIT_DATA, 358, 206, 312, 18, h_ui_font);
 
+        // Seed legacy userdata/profile.ini once so switching away from Default (legacy) and back
+        // restores its original APK and data paths.
+        {
+            const auto base = GetPortBaseDir();
+            std::error_code ec;
+            if (cfg.active_version.empty()) {
+                const auto leg_ud = base / "userdata";
+                const auto leg_meta = leg_ud / "profile.ini";
+                if (std::filesystem::is_directory(leg_ud, ec) && !std::filesystem::exists(leg_meta, ec)) {
+                    SaveVersionProfileMeta(base, "", cfg);
+                }
+            } else {
+                const auto ver_meta = base / "versions" / cfg.active_version / "profile.ini";
+                if (std::filesystem::is_regular_file(ver_meta, ec)) {
+                    LoadVersionProfileMeta(base, cfg.active_version, cfg);
+                }
+            }
+        }
+
         RefreshVersionProfiles();
         SyncIndicesFromConfig();
         PopulateEditsFromConfig();
@@ -1644,23 +2016,24 @@ public:
         return res_idx == static_cast<int>(std::size(kResChoices)) - 1;
     }
 
-    void ReadEditsToConfig() {
-        auto read_str = [](HWND h) -> std::string {
-            int len = GetWindowTextLengthW(h);
-            if (len <= 0) return {};
-            std::wstring w(static_cast<size_t>(len) + 1, L'\0');
-            GetWindowTextW(h, w.data(), len + 1);
-            w.resize(static_cast<size_t>(len));
-            return WideToUtf8(w);
-        };
+    static std::string ReadEditText(HWND h) {
+        if (!h) return {};
+        int len = GetWindowTextLengthW(h);
+        if (len <= 0) return {};
+        std::wstring w(static_cast<size_t>(len) + 1, L'\0');
+        GetWindowTextW(h, w.data(), len + 1);
+        w.resize(static_cast<size_t>(len));
+        return WideToUtf8(w);
+    }
 
+    void ReadEditsToConfig() {
         if (!IsCustomRes()) {
             cfg.width = kResChoices[res_idx].w;
             cfg.height = kResChoices[res_idx].h;
         } else {
             try {
-                int w = std::stoi(read_str(ed_custom_w));
-                int h = std::stoi(read_str(ed_custom_h));
+                int w = std::stoi(ReadEditText(ed_custom_w));
+                int h = std::stoi(ReadEditText(ed_custom_h));
                 cfg.width = (w <= 0) ? 0 : std::max(640, w);
                 cfg.height = (h <= 0) ? 0 : std::max(360, h);
             } catch (...) {}
@@ -1669,11 +2042,11 @@ public:
         cfg.render_scale = kScaleChoices[scale_idx].scale;
         cfg.anisotropy = kAnisoChoices[aniso_idx].aniso;
 
-        try { cfg.steer_ramp_rate = std::clamp(std::stof(read_str(ed_ramp)), 0.5f, 20.0f); } catch (...) {}
-        try { cfg.steer_return_rate = std::clamp(std::stof(read_str(ed_return)), 0.5f, 30.0f); } catch (...) {}
+        try { cfg.steer_ramp_rate = std::clamp(std::stof(ReadEditText(ed_ramp)), 0.5f, 20.0f); } catch (...) {}
+        try { cfg.steer_return_rate = std::clamp(std::stof(ReadEditText(ed_return)), 0.5f, 30.0f); } catch (...) {}
 
-        cfg.apk_path = read_str(ed_apk);
-        cfg.readonly_files_dir = read_str(ed_data);
+        // Do not overwrite cfg.apk_path with an unextracted Browse path; BtnExtractApk commits it on success.
+        cfg.readonly_files_dir = ReadEditText(ed_data);
 
         cfg.key_back = cfg.key_pause;
         cfg.high_quality_preset = (cfg.quality_preset == QualityPreset::Ultra);
@@ -1836,6 +2209,8 @@ public:
         Gdiplus::StringFormat sf;
         sf.SetAlignment(Gdiplus::StringAlignmentNear);
         sf.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+        sf.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
+        sf.SetTrimming(Gdiplus::StringTrimmingEllipsisCharacter);
         g.DrawString(text, -1, &font, Gdiplus::RectF(fx + Sf(12.0f), fy, fw - Sf(32.0f), fh), &sf, &br_t);
 
         // Dropdown chevron
@@ -2257,7 +2632,7 @@ public:
             Gdiplus::StringFormat sf_wrap;
             sf_wrap.SetAlignment(Gdiplus::StringAlignmentNear);
             sf_wrap.SetLineAlignment(Gdiplus::StringAlignmentNear);
-            g.DrawString(L"Each extracted RR3 version stores its own userdata & work_bins inside versions/<name> so you can switch versions without conflicts. Original files stay untouched.",
+            g.DrawString(L"Each folder in versions/<name> keeps its own userdata, work_bins, APK, and data folder separate. Original files stay untouched.",
                          -1, &f_sub,
                          Gdiplus::RectF(Sf(static_cast<float>(kContentX)), Sf(56.0f),
                                         Sf(static_cast<float>(kContentW)), Sf(34.0f)),
@@ -2265,16 +2640,17 @@ public:
 
             // Group 1: Version selector + Android APK + Data folder + status row (y=92..294)
             DrawGroupedContainer(g, kContentX, 92, kContentW, 202, {140, 190, 240});
-            draw_txt(kContentX + 16, 92, 96, 48, L"Version", pal.alt ? f_body_semi : f_body, br_card_txt);
+            draw_txt(kContentX + 16, 92, 92, 48, L"Version", pal.alt ? f_body_semi : f_body, br_card_txt);
             std::wstring ver_lbl = L"Default";
             if (version_idx >= 0 && version_idx < static_cast<int>(version_profiles.size())) {
                 ver_lbl = Utf8ToWide(version_profiles[version_idx].display_name);
             } else if (!cfg.active_version.empty()) {
                 ver_lbl = Utf8ToWide(cfg.active_version);
             }
-            DrawDropdownButton(g, f_body, 352, 101, 244, 30, ver_lbl.c_str(), HitKind::DropVersion);
-            DrawButton(g, f_sub, 604, 101, 70, 30, L"Open", HitKind::BtnOpenVersionDir);
-            DrawButton(g, f_sub, 682, 101, 74, 30, L"Delete", HitKind::BtnDeleteVersion);
+            DrawDropdownButton(g, f_body, 352, 101, 204, 30, ver_lbl.c_str(), HitKind::DropVersion);
+            DrawButton(g, f_sub_semi, 564, 101, 56, 30, L"New", HitKind::BtnNewVersion);
+            DrawButton(g, f_sub, 626, 101, 60, 30, L"Open", HitKind::BtnOpenVersionDir);
+            DrawButton(g, f_sub, 692, 101, 64, 30, L"Delete", HitKind::BtnDeleteVersion);
 
             draw_txt(kContentX + 16, 140, 96, 50, L"Android APK", pal.alt ? f_body_semi : f_body, br_card_txt);
             DrawInputShell(g, 352, 150, 244, 30);
@@ -2482,7 +2858,6 @@ public:
                 break;
             }
             case HitKind::DropVersion: {
-                ReadEditsToConfig();
                 RefreshVersionProfiles();
                 std::vector<std::wstring> items;
                 for (const auto& vp : version_profiles) {
@@ -2491,7 +2866,9 @@ public:
                 int pick = ShowCustomDropdown(hwnd, hinst, dpi, FindZoneRect(kind), items, version_idx, pal);
                 if (pick >= 0 && pick < static_cast<int>(version_profiles.size()) && pick != version_idx) {
                     const auto base = GetPortBaseDir();
-                    if (!cfg.active_version.empty()) {
+                    std::error_code ec;
+                    // Persist current profile settings without reading unextracted text from ed_apk.
+                    if (!cfg.active_version.empty() || std::filesystem::is_directory(base / "userdata", ec)) {
                         SaveVersionProfileMeta(base, cfg.active_version, cfg);
                     }
                     LoadVersionProfileMeta(base, version_profiles[pick].id, cfg);
@@ -2501,6 +2878,30 @@ public:
                     SaveConfig(config_path, cfg);
                     SetToast(L"Switched to " + Utf8ToWide(version_profiles[pick].display_name), kColGreen);
                     StartAnimTimer();
+                }
+                break;
+            }
+            case HitKind::BtnNewVersion: {
+                std::string raw_name;
+                if (ShowNewVersionPopup(hwnd, hinst, dpi, pal, raw_name)) {
+                    const auto base = GetPortBaseDir();
+                    std::error_code ec;
+                    if (!cfg.active_version.empty() || std::filesystem::is_directory(base / "userdata", ec)) {
+                        SaveVersionProfileMeta(base, cfg.active_version, cfg);
+                    }
+                    std::string created_id;
+                    std::string st;
+                    if (CreateVersionProfile(base, raw_name, cfg, created_id, st)) {
+                        RefreshVersionProfiles();
+                        sp_online_mode.target = cfg.online_mode ? 1.0f : 0.0f;
+                        PopulateEditsFromConfig();
+                        SaveConfig(config_path, cfg);
+                        SetToast(L"Created " + Utf8ToWide(created_id), kColGreen);
+                        StartAnimTimer();
+                        InvalidateRect(hwnd, nullptr, FALSE);
+                    } else {
+                        SetToast(Utf8ToWide(st), kColRed);
+                    }
                 }
                 break;
             }
@@ -2591,23 +2992,31 @@ public:
                 std::filesystem::path p;
                 if (PickFileDialog(hwnd, L"Select Real Racing 3 APK",
                                    L"Android APK (*.apk)\0*.apk\0All Files (*.*)\0*.*\0", p)) {
-                    cfg.apk_path = p.string();
                     SetWindowTextW(ed_apk, p.c_str());
-                    SetToast(L"APK selected");
+                    SetToast(L"Click Extract to install APK");
                 }
                 break;
             }
             case HitKind::BtnExtractApk: {
-                ReadEditsToConfig();
-                if (cfg.apk_path.empty()) {
+                const std::string chosen_apk = ReadEditText(ed_apk);
+                const std::string chosen_data = ReadEditText(ed_data);
+                if (chosen_apk.empty()) {
                     SetToast(L"Select a Real Racing 3 APK first", kColRed);
                     break;
                 }
+                const std::string saved_apk = cfg.apk_path;
+                const std::string saved_ro = cfg.readonly_files_dir;
+                cfg.readonly_files_dir = chosen_data;
+
                 SetToast(L"Extracting libraries...");
                 UpdateWindow(hwnd);
                 std::string profile_id;
                 std::string st;
-                bool ok = ExtractApkToVersionProfile(cfg.apk_path, GetPortBaseDir(), cfg, profile_id, st);
+                bool ok = ExtractApkToVersionProfile(chosen_apk, GetPortBaseDir(), cfg, profile_id, st);
+                if (!ok) {
+                    cfg.apk_path = saved_apk;
+                    cfg.readonly_files_dir = saved_ro;
+                }
                 RefreshVersionProfiles();
                 sp_online_mode.target = cfg.online_mode ? 1.0f : 0.0f;
                 PopulateEditsFromConfig();
@@ -2631,9 +3040,7 @@ public:
                     if (NormalizeGameDataDir(dir, norm, st)) {
                         cfg.readonly_files_dir = norm.string();
                         SetWindowTextW(ed_data, norm.c_str());
-                        if (!cfg.active_version.empty()) {
-                            SaveVersionProfileMeta(GetPortBaseDir(), cfg.active_version, cfg);
-                        }
+                        SaveVersionProfileMeta(GetPortBaseDir(), cfg.active_version, cfg);
                         data_status = CheckGameDataStatus(cfg);
                         SaveConfig(config_path, cfg);
                         SetToast(L"Data folder verified", kColGreen);
@@ -2645,7 +3052,6 @@ public:
                 break;
             }
             case HitKind::BtnOpenVersionDir: {
-                ReadEditsToConfig();
                 std::filesystem::path dir = cfg.active_version.empty()
                                                 ? GetPortBaseDir()
                                                 : (GetPortBaseDir() / "versions" / cfg.active_version);
@@ -2655,7 +3061,6 @@ public:
                 break;
             }
             case HitKind::BtnDeleteVersion: {
-                ReadEditsToConfig();
                 const std::string target_id = cfg.active_version;
                 const std::wstring target_disp = target_id.empty() ? L"Default (legacy)" : Utf8ToWide(target_id);
                 const std::filesystem::path target_root = target_id.empty()
@@ -2679,6 +3084,8 @@ public:
                             LoadVersionProfileMeta(GetPortBaseDir(), remaining.front().id, cfg);
                         } else {
                             cfg.active_version.clear();
+                            cfg.apk_path.clear();
+                            cfg.readonly_files_dir.clear();
                             cfg.userdata_dir.clear();
                             cfg.work_bins_dir.clear();
                             ApplyPortableDefaultPaths(cfg);
@@ -2793,8 +3200,10 @@ public:
             }
             case HitKind::BtnSave: {
                 ReadEditsToConfig();
-                if (!cfg.active_version.empty()) {
-                    SaveVersionProfileMeta(GetPortBaseDir(), cfg.active_version, cfg);
+                const auto base = GetPortBaseDir();
+                std::error_code ec;
+                if (!cfg.active_version.empty() || std::filesystem::is_directory(base / "userdata", ec)) {
+                    SaveVersionProfileMeta(base, cfg.active_version, cfg);
                 }
                 bool ok = SaveConfig(config_path, cfg);
                 data_status = CheckGameDataStatus(cfg);
@@ -2804,8 +3213,10 @@ public:
             }
             case HitKind::BtnPlay: {
                 ReadEditsToConfig();
-                if (!cfg.active_version.empty()) {
-                    SaveVersionProfileMeta(GetPortBaseDir(), cfg.active_version, cfg);
+                const auto base = GetPortBaseDir();
+                std::error_code ec;
+                if (!cfg.active_version.empty() || std::filesystem::is_directory(base / "userdata", ec)) {
+                    SaveVersionProfileMeta(base, cfg.active_version, cfg);
                 }
                 SaveConfig(config_path, cfg);
                 data_status = CheckGameDataStatus(cfg);
@@ -2819,6 +3230,9 @@ public:
                 }
                 if (data_status.is_project_resurrection && !data_status.has_depot && !cfg.online_mode) {
                     cfg.online_mode = true;
+                    if (!cfg.active_version.empty() || std::filesystem::is_directory(base / "userdata", ec)) {
+                        SaveVersionProfileMeta(base, cfg.active_version, cfg);
+                    }
                     SaveConfig(config_path, cfg);
                 }
                 launch_requested = true;

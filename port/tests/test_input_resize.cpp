@@ -684,6 +684,7 @@ void TestConfigQualityVerboseAndDistTools() {
             CHECK(ExtractApkToVersionProfile(prr_apk, ver_base, vcfg, pid_prr, vmsg));
             CHECK(pid_prr == "Project-Resurrection");
             CHECK(vcfg.active_version == "Project-Resurrection");
+            CHECK(vcfg.apk_path == prr_apk.string());
             CHECK(vcfg.online_mode);
             CHECK(vcfg.readonly_files_dir.empty());
             CHECK(fs::is_regular_file(ver_base / "versions" / "Project-Resurrection" / "work_bins" / "lib" / "arm64-v8a" / "libRealRacing3.so", ec));
@@ -696,14 +697,55 @@ void TestConfigQualityVerboseAndDistTools() {
                 CHECK(ExtractApkToVersionProfile(stock_apk, ver_base, vcfg, pid_stock, vmsg));
                 CHECK(pid_stock == "RR3-v14.0.1");
                 CHECK(vcfg.active_version == "RR3-v14.0.1");
-                // PRR save and binaries should still be in place.
+                CHECK(vcfg.apk_path == stock_apk.string());
+                const fs::path stock_data = tmp / "stock_data_ro";
+                fs::create_directories(stock_data / ".depot", ec);
+                vcfg.readonly_files_dir = stock_data.string();
+                vcfg.online_mode = false;
+                CHECK(SaveVersionProfileMeta(ver_base, "RR3-v14.0.1", vcfg));
+
+                // Failed extraction of an invalid or 32-bit-only APK must not touch the active profile.
+                const fs::path bad_apk = tmp / "not_arm64.apk";
+                { std::ofstream bf(bad_apk, std::ios::binary); bf << "not a zip"; }
+                std::string pid_bad;
+                CHECK(!ExtractApkToVersionProfile(bad_apk, ver_base, vcfg, pid_bad, vmsg));
+                CHECK(vcfg.active_version == "RR3-v14.0.1");
+                CHECK(vcfg.apk_path == stock_apk.string());
+                CHECK(vcfg.readonly_files_dir == stock_data.string());
+
+                // PRR save and profile.ini must remain untouched with its own APK and empty data folder.
                 CHECK(fs::is_regular_file(ver_base / "versions" / "Project-Resurrection" / "userdata" / "doc" / "prr.dat", ec));
                 auto profiles = ListVersionProfiles(ver_base);
                 CHECK(profiles.size() == 2);
-                // Switch back to PRR.
                 CHECK(LoadVersionProfileMeta(ver_base, "Project-Resurrection", vcfg));
                 CHECK(vcfg.active_version == "Project-Resurrection");
+                CHECK(vcfg.apk_path == prr_apk.string());
+                CHECK(vcfg.readonly_files_dir.empty());
+                CHECK(vcfg.online_mode);
                 CHECK(fs::is_regular_file(fs::path(vcfg.userdata_dir) / "doc" / "prr.dat", ec));
+
+                // Switch back to RR3-v14.0.1 and verify its APK and data folder are restored.
+                CHECK(LoadVersionProfileMeta(ver_base, "RR3-v14.0.1", vcfg));
+                CHECK(vcfg.active_version == "RR3-v14.0.1");
+                CHECK(vcfg.apk_path == stock_apk.string());
+                CHECK(vcfg.readonly_files_dir == stock_data.string());
+                CHECK(!vcfg.online_mode);
+
+                // Creating a custom named snapshot and extracting into it keeps the custom folder name.
+                std::string pid_custom;
+                CHECK(CreateVersionProfile(ver_base, "My PRR Snapshot", vcfg, pid_custom, vmsg));
+                CHECK(pid_custom == "My-PRR-Snapshot");
+                CHECK(vcfg.active_version == "My-PRR-Snapshot");
+                CHECK(vcfg.apk_path.empty());
+                CHECK(vcfg.readonly_files_dir.empty());
+                CHECK(!vcfg.online_mode);
+                std::string pid_ext_custom;
+                CHECK(ExtractApkToVersionProfile(prr_apk, ver_base, vcfg, pid_ext_custom, vmsg));
+                CHECK(pid_ext_custom == "My-PRR-Snapshot");
+                CHECK(vcfg.active_version == "My-PRR-Snapshot");
+                CHECK(vcfg.apk_path == prr_apk.string());
+                CHECK(fs::is_regular_file(ver_base / "versions" / "My-PRR-Snapshot" / "work_bins" / "lib" / "arm64-v8a" / "libRealRacing3.so", ec));
+
                 // Delete RR3-v14.0.1 while keeping PRR intact.
                 CHECK(DeleteVersionProfile(ver_base, "RR3-v14.0.1", {}, vmsg));
                 CHECK(!fs::exists(ver_base / "versions" / "RR3-v14.0.1", ec));
@@ -725,6 +767,55 @@ void TestConfigQualityVerboseAndDistTools() {
                 vc.active_version = "RR3-v7.6.0-Premium";
                 CHECK(DetectInstalledGameVersion(vc) == "7.6.0");
             }
+        }
+
+        // Manual version snapshot creation and per-profile path isolation (runs without external APKs)
+        {
+            const fs::path snap_base = tmp / "snap_base";
+            PcConfig sc;
+            std::string sid, smsg;
+            CHECK(!CreateVersionProfile(snap_base, "", sc, sid, smsg));
+            CHECK(!CreateVersionProfile(snap_base, "   ---   ", sc, sid, smsg));
+            CHECK(CreateVersionProfile(snap_base, "7.6.0 Clean", sc, sid, smsg));
+            CHECK(sid == "7.6.0-Clean");
+            CHECK(sc.active_version == "7.6.0-Clean");
+            CHECK(sc.apk_path.empty() && sc.readonly_files_dir.empty() && !sc.online_mode);
+            CHECK(!CreateVersionProfile(snap_base, "7.6.0 Clean", sc, sid, smsg)); // duplicate rejected
+
+            sc.apk_path = R"(C:\apks\rr3_760.apk)";
+            sc.readonly_files_dir = R"(C:\data\760\files)";
+            sc.online_mode = false;
+            CHECK(SaveVersionProfileMeta(snap_base, "7.6.0-Clean", sc));
+
+            CHECK(CreateVersionProfile(snap_base, "PRR Fresh", sc, sid, smsg));
+            CHECK(sid == "PRR-Fresh");
+            CHECK(sc.apk_path.empty() && sc.readonly_files_dir.empty());
+            sc.apk_path = R"(C:\apks\prr.apk)";
+            sc.online_mode = true;
+            CHECK(SaveVersionProfileMeta(snap_base, "PRR-Fresh", sc));
+
+            // Legacy root profile also stores and restores its own paths cleanly.
+            fs::create_directories(snap_base / "userdata", ec);
+            PcConfig leg;
+            leg.apk_path = R"(C:\apks\legacy_1401.apk)";
+            leg.readonly_files_dir = R"(C:\data\legacy\files)";
+            leg.online_mode = false;
+            CHECK(SaveVersionProfileMeta(snap_base, "", leg));
+
+            CHECK(LoadVersionProfileMeta(snap_base, "7.6.0-Clean", sc));
+            CHECK(sc.apk_path == R"(C:\apks\rr3_760.apk)");
+            CHECK(sc.readonly_files_dir == R"(C:\data\760\files)");
+            CHECK(!sc.online_mode);
+
+            CHECK(LoadVersionProfileMeta(snap_base, "PRR-Fresh", sc));
+            CHECK(sc.apk_path == R"(C:\apks\prr.apk)");
+            CHECK(sc.readonly_files_dir.empty());
+            CHECK(sc.online_mode);
+
+            CHECK(LoadVersionProfileMeta(snap_base, "", sc));
+            CHECK(sc.active_version.empty());
+            CHECK(sc.apk_path == R"(C:\apks\legacy_1401.apk)");
+            CHECK(sc.readonly_files_dir == R"(C:\data\legacy\files)");
         }
 
         // Secondary keybinding INI roundtrip (incl. cleared "None" secondary & legacy key_handbrake migration)
