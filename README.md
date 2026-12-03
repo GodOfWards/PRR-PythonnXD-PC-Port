@@ -15,6 +15,43 @@ A native Windows x64 port of Real Racing 3 (Android). It runs offline through Di
 > [!IMPORTANT]
 > Delete `userdata` and `work_bins` when switching to other version, also back up your data when deleting those folders.
 
+## Project Resurrection changes in this fork
+
+This fork is maintained by Project Resurrection. It is the upstream port
+with our safety and security changes on top. Every line we changed is
+marked with a `PRR:` comment in the code, and our new files say so at
+the top. Upstream's own text below is unchanged.
+
+**What's different from upstream:**
+- **No self-updater.** The launcher never checks for or installs
+  updates. Get new builds only from Project Resurrection.
+- **Pinned dependencies.** `port/third_party.lock.json` lists every
+  third-party library with its exact version and SHA-256.
+  `port\fetch_deps.cmd` downloads exactly those and stops if a hash
+  doesn't match. Run it before `port\build.cmd`. The build scripts no
+  longer need fixed `D:\` paths.
+- **Certificates are checked.** Online requests check TLS certificates
+  again. Project Resurrection's server is trusted only with its own CA.
+  Redirects can't downgrade to plain http or carry the game's headers to
+  another host. Proxy auto-detection (WPAD) is not used.
+- **Online mode is your choice.** The launcher asks before turning it
+  on and never switches it on by itself. Offline, the port makes no
+  network connection and opens no web links.
+- **The game lib is kept in its folders.** Its file reads stay inside
+  the port's own folders, and libc buffer-size checks are enforced
+  (64-bit and 32-bit).
+- **Safer deletes.** "Clear data" and "Delete version" remove only
+  folders the port made, never your own folders, and back up your saves
+  first. Extract copies the new libs before deleting the old ones.
+- **Smaller fixes:** the Discord connection checks it's talking to your
+  own Discord; the download cache is cleared only when you pick another
+  data folder; a full-strength stack canary.
+
+Part of Project Resurrection's work on Real Racing 3. Not affiliated
+with, endorsed or supported by Electronic Arts. Like upstream, this fork
+is licensed under GPL-3.0; the changes above are modifications under its
+section 5.
+
 ## Support this project by giving the repo a star!
 
 Support the project by giving the repo a star to get recognition, also share this project to everyone who's interested in Real Racing 3!
