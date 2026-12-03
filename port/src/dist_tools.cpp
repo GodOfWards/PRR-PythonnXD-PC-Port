@@ -402,32 +402,32 @@ bool EnsureApkResExtracted(const std::filesystem::path& apk_path,
             std::filesystem::remove_all(apk_out / "res", ec);
             std::filesystem::remove(stamp_path, ec);
         }
-        out_status = "APK res/ present in game data folder.";
+        out_status = "APK resources found in your data folder.";
         return true;
     }
     if (!userdata_dir.empty() &&
         std::filesystem::is_regular_file(apk_out / "res" / "asset_list_base.txt", ec)) {
         if (!has_apk) {
-            out_status = "APK res/ already unpacked in userdata/apk/res.";
+            out_status = "APK resources are already unpacked.";
             return true;
         }
         std::ifstream sf(stamp_path);
         std::string saved_sig;
         if (sf.is_open() && std::getline(sf, saved_sig) && saved_sig == apk_sig) {
-            out_status = "APK res/ up to date in userdata/apk/res.";
+            out_status = "APK resources are up to date.";
             return true;
         }
     }
     if (!has_apk) {
-        out_status = "Missing files/apk/res/ and no APK found to extract inner resource ZIP.";
+        out_status = "Missing files/apk/res/ and no APK found to unpack resources from.";
         return false;
     }
     if (userdata_dir.empty()) {
         if (std::filesystem::is_regular_file(readonly_files_dir / "apk" / "res" / "asset_list_base.txt", ec)) {
-            out_status = "APK res/ present in game data folder.";
+            out_status = "APK resources found in your data folder.";
             return true;
         }
-        out_status = "No writable userdata_dir available for APK res/ extraction.";
+        out_status = "No writable userdata folder available to unpack APK resources.";
         return false;
     }
 
@@ -685,10 +685,10 @@ bool ClearPortRuntimeFolders(const std::filesystem::path& userdata_dir,
         return false;
     }
     if (removed == 0) {
-        out_status = "userdata and work_bins folders are already absent.";
+        out_status = "Nothing to delete (userdata and work_bins are already gone).";
         return true;
     }
-    out_status = "Deleted userdata and work_bins folders cleanly.";
+    out_status = "Deleted userdata and work_bins.";
     return true;
 }
 
@@ -873,7 +873,7 @@ GameDataStatus CheckGameDataStatus(const PcConfig& cfg) {
 
     std::ostringstream oss;
     if (st.has_libs && st.is_project_resurrection && !st.has_depot) {
-        oss << "Ready to play (Project Resurrection · downloads assets online)";
+        oss << "Ready to play (Project Resurrection · online assets)";
     } else if (st.has_libs && st.has_depot) {
         std::string build_tag;
         if (st.is_project_resurrection) {
@@ -884,17 +884,17 @@ GameDataStatus CheckGameDataStatus(const PcConfig& cfg) {
             build_tag = "RR3 v14.0.1 modded";
         } else {
             const std::string ver = DetectInstalledGameVersion(cfg);
-            build_tag = ver.empty() ? "RR3 custom version" : ("RR3 v" + ver);
+            build_tag = ver.empty() ? "RR3 custom" : ("RR3 v" + ver);
         }
         oss << "Ready to play (" << build_tag
             << " · " << DepotGpuFormatToString(st.depot_profile.gpu_format)
             << " · UI " << DepotGuiTierToDirName(st.depot_profile.gui_tier) << ")";
     } else if (!st.has_libs && !st.has_depot) {
-        oss << "Setup required: extract your Real Racing 3 APK (and select com.ea.games.r3_row unless using Project Resurrection).";
+        oss << "Pick an RR3 APK and click Extract. Also set com.ea.games.r3_row (not needed for Project Resurrection).";
     } else if (!st.has_libs) {
-        oss << "Missing ARM64 libraries: browse for Real Racing 3 APK and click Extract.";
+        oss << "Missing game binaries. Pick an RR3 APK and click Extract.";
     } else {
-        oss << "Libraries OK, but .depot folder was not found in Game Data path.";
+        oss << "Binaries are ready, but no .depot folder was found in the data path.";
     }
     st.summary = oss.str();
     return st;
@@ -905,18 +905,18 @@ bool ExtractArm64LibsFromApk(const std::filesystem::path& apk_path,
                              std::string& out_status) {
     std::error_code ec;
     if (!std::filesystem::is_regular_file(apk_path, ec)) {
-        out_status = "APK file not found: " + apk_path.string();
+        out_status = "Couldn't find APK: " + apk_path.string();
         return false;
     }
 
     std::ifstream in(apk_path, std::ios::binary | std::ios::ate);
     if (!in.is_open()) {
-        out_status = "Could not open APK file for reading.";
+        out_status = "Couldn't open the APK file.";
         return false;
     }
     const int64_t file_size = static_cast<int64_t>(in.tellg());
     if (file_size < 22) {
-        out_status = "File is too small to be a valid APK/ZIP archive.";
+        out_status = "This file isn't a valid APK.";
         return false;
     }
 
@@ -937,7 +937,7 @@ bool ExtractArm64LibsFromApk(const std::filesystem::path& apk_path,
         }
     }
     if (eocd_pos < 0) {
-        out_status = "Invalid APK: ZIP Central Directory header not found.";
+        out_status = "This file doesn't look like a valid APK.";
         return false;
     }
 
@@ -945,7 +945,7 @@ bool ExtractArm64LibsFromApk(const std::filesystem::path& apk_path,
     const uint32_t cd_size = ReadLe32(tail.data() + eocd_pos + 12);
     const uint32_t cd_offset = ReadLe32(tail.data() + eocd_pos + 16);
     if (static_cast<int64_t>(cd_offset) + static_cast<int64_t>(cd_size) > file_size) {
-        out_status = "Invalid APK: Central Directory extends past EOF.";
+        out_status = "This APK looks corrupted.";
         return false;
     }
 
@@ -953,7 +953,7 @@ bool ExtractArm64LibsFromApk(const std::filesystem::path& apk_path,
     in.seekg(cd_offset, std::ios::beg);
     in.read(reinterpret_cast<char*>(cd.data()), static_cast<std::streamsize>(cd_size));
     if (!in.good()) {
-        out_status = "Failed reading ZIP Central Directory.";
+        out_status = "Couldn't read the APK contents.";
         return false;
     }
 
@@ -1047,7 +1047,7 @@ bool ExtractArm64LibsFromApk(const std::filesystem::path& apk_path,
     if (!extracted.count("libRealRacing3.so") ||
         !extracted.count("libc++_shared.so") ||
         !extracted.count("libfmodex.so")) {
-        out_status = "APK is missing required ARM64 libraries (lib/arm64-v8a/libRealRacing3.so, libc++_shared.so, libfmodex.so).";
+        out_status = "This APK doesn't include 64-bit ARM libraries (arm64-v8a). Older 32-bit-only APKs aren't supported.";
         return false;
     }
 
@@ -1055,18 +1055,18 @@ bool ExtractArm64LibsFromApk(const std::filesystem::path& apk_path,
     const std::string sha = ComputeFileSha256Hex(p_rr3);
     const bool is_prr = (sha != kExpectedRr3SoSha256) && IsProjectResurrectionSo(p_rr3);
     if (sha == kExpectedRr3SoSha256) {
-        out_status = "Extracted " + std::to_string(extracted.size()) +
-                     " ARM64 libraries (RR3 v14.0.1).";
+        out_status = "Unpacked " + std::to_string(extracted.size()) +
+                     " files (RR3 v14.0.1).";
     } else if (is_prr) {
-        out_status = "Extracted " + std::to_string(extracted.size()) +
-                     " ARM64 libraries (Project Resurrection detected).\n"
-                     "No separate game data folder is required — assets can download automatically in Online mode.";
+        out_status = "Unpacked " + std::to_string(extracted.size()) +
+                     " files (Project Resurrection).\n"
+                     "You don't need a separate data folder. It will download assets automatically in Online mode.";
     } else if (IsCompatibleRr3_14_0_1So(p_rr3)) {
-        out_status = "Extracted " + std::to_string(extracted.size()) +
-                     " ARM64 libraries (modded RR3 v14.0.1 build).";
+        out_status = "Unpacked " + std::to_string(extracted.size()) +
+                     " files (modded RR3 v14.0.1).";
     } else {
-        out_status = "Extracted " + std::to_string(extracted.size()) +
-                     " ARM64 libraries (custom/other RR3 version).";
+        out_status = "Unpacked " + std::to_string(extracted.size()) +
+                     " files (other RR3 build).";
     }
     return true;
 }
@@ -1076,25 +1076,25 @@ bool NormalizeGameDataDir(const std::filesystem::path& chosen_dir,
                           std::string& out_status) {
     std::error_code ec;
     if (!std::filesystem::is_directory(chosen_dir, ec)) {
-        out_status = "Selected folder does not exist.";
+        out_status = "That folder doesn't exist.";
         return false;
     }
     if (std::filesystem::is_directory(chosen_dir / ".depot", ec)) {
         out_files_dir = chosen_dir.lexically_normal();
-        out_status = "Valid RR3 game data folder (.depot found).";
+        out_status = "Found .depot folder.";
         return true;
     }
     if (std::filesystem::is_directory(chosen_dir / "files" / ".depot", ec)) {
         out_files_dir = (chosen_dir / "files").lexically_normal();
-        out_status = "Valid RR3 game data folder (normalized to files/).";
+        out_status = "Found files/.depot folder.";
         return true;
     }
     if (chosen_dir.filename() == ".depot" && chosen_dir.has_parent_path()) {
         out_files_dir = chosen_dir.parent_path().lexically_normal();
-        out_status = "Valid RR3 game data folder (normalized from .depot).";
+        out_status = "Found .depot folder.";
         return true;
     }
-    out_status = "Selected folder does not contain a .depot subfolder. Choose com.ea.games.r3_row or its files/ folder.";
+    out_status = "Couldn't find a .depot folder in there. Pick com.ea.games.r3_row or its files folder.";
     return false;
 }
 
@@ -1131,8 +1131,9 @@ bool ExportUserData(const std::filesystem::path& userdata_dir,
     }
 
     char buf[256]{};
-    std::snprintf(buf, sizeof(buf), "Exported %zu save file(s) (%.1f KB) to %s",
-                  count, static_cast<double>(bytes) / 1024.0, dest_dir.string().c_str());
+    std::snprintf(buf, sizeof(buf), "Exported %zu save %s (%.1f KB) to %s",
+                  count, count == 1 ? "file" : "files",
+                  static_cast<double>(bytes) / 1024.0, dest_dir.string().c_str());
     out_status = buf;
     return true;
 }
@@ -1218,7 +1219,9 @@ bool ImportUserData(const std::filesystem::path& src_path,
         }
     }
 
-    out_status = "Imported " + std::to_string(imported_files) + " save file(s) into userdata/doc." + backup_note;
+    out_status = "Imported " + std::to_string(imported_files) +
+                 (imported_files == 1 ? " save file into userdata/doc." : " save files into userdata/doc.") +
+                 backup_note;
     return true;
 }
 
@@ -1370,7 +1373,7 @@ bool ExportSaveFile(const std::filesystem::path& userdata_dir,
     std::error_code ec;
     const auto src_doc = userdata_dir / "doc";
     if (!std::filesystem::is_directory(src_doc, ec)) {
-        out_status = "No save data folder found at " + src_doc.string();
+        out_status = "Couldn't find a save folder at " + src_doc.string();
         return false;
     }
     if (dest_file.has_parent_path()) {
@@ -1380,13 +1383,13 @@ bool ExportSaveFile(const std::filesystem::path& userdata_dir,
     if (!HasLowerExt(dest_file, ".zip")) {
         const auto primary_save = src_doc / "character.2.dat";
         if (!std::filesystem::is_regular_file(primary_save, ec)) {
-            out_status = "No character.2.dat save file found yet.";
+            out_status = "No save file found yet (character.2.dat). Launch the game once first.";
             return false;
         }
         std::filesystem::copy_file(primary_save, dest_file,
                                    std::filesystem::copy_options::overwrite_existing, ec);
         if (ec) {
-            out_status = "Failed exporting save: " + ec.message();
+            out_status = "Couldn't export save: " + ec.message();
             return false;
         }
         auto sz = std::filesystem::file_size(dest_file, ec);
@@ -1447,7 +1450,7 @@ bool ExportSaveFile(const std::filesystem::path& userdata_dir,
     }
 
     if (entries.empty()) {
-        out_status = "No save files found to export.";
+        out_status = "There aren't any save files to export yet.";
         return false;
     }
 
@@ -1495,8 +1498,9 @@ bool ExportSaveFile(const std::filesystem::path& userdata_dir,
     }
 
     char buf[256]{};
-    std::snprintf(buf, sizeof(buf), "Exported %zu save file(s) (%.1f KB) to %s",
-                  entries.size(), static_cast<double>(zip.size()) / 1024.0, dest_file.string().c_str());
+    std::snprintf(buf, sizeof(buf), "Exported %zu save %s (%.1f KB) to %s",
+                  entries.size(), entries.size() == 1 ? "file" : "files",
+                  static_cast<double>(zip.size()) / 1024.0, dest_file.string().c_str());
     out_status = buf;
     return true;
 }
@@ -1505,7 +1509,7 @@ bool ImportSaveFiles(const std::vector<std::filesystem::path>& src_files,
                      const std::filesystem::path& userdata_dir,
                      std::string& out_status) {
     if (src_files.empty()) {
-        out_status = "No save files selected.";
+        out_status = "Pick at least one save file.";
         return false;
     }
     std::error_code ec;
@@ -1522,7 +1526,7 @@ bool ImportSaveFiles(const std::vector<std::filesystem::path>& src_files,
                               std::filesystem::copy_options::recursive |
                               std::filesystem::copy_options::overwrite_existing, ec);
         if (ec) {
-            out_status = "Aborted import: could not create backup (" + ec.message() + ").";
+            out_status = "Stopped import because the backup failed (" + ec.message() + ").";
             return false;
         }
         backup_note = " Backup saved to " + backup_dir.filename().string() + ".";
@@ -1547,7 +1551,7 @@ bool ImportSaveFiles(const std::vector<std::filesystem::path>& src_files,
             if (c_src != c_dst) {
                 std::filesystem::copy_file(src, dst, std::filesystem::copy_options::overwrite_existing, ec);
                 if (ec) {
-                    out_status = "Failed copying " + src.filename().string() + ": " + ec.message();
+                    out_status = "Couldn't copy " + src.filename().string() + ": " + ec.message();
                     return false;
                 }
             }
@@ -1555,10 +1559,11 @@ bool ImportSaveFiles(const std::vector<std::filesystem::path>& src_files,
         }
     }
     if (imported == 0) {
-        out_status = "No valid save files were imported.";
+        out_status = "Didn't find any valid save files to import.";
         return false;
     }
-    out_status = "Imported " + std::to_string(imported) + " save file(s)." + backup_note;
+    out_status = "Imported " + std::to_string(imported) +
+                 (imported == 1 ? " save file." : " save files.") + backup_note;
     return true;
 }
 
@@ -2001,7 +2006,7 @@ bool CreateVersionProfile(const std::filesystem::path& base_dir,
     out_profile_id.clear();
     const std::string trimmed = TrimAscii(raw_name);
     if (trimmed.empty()) {
-        out_status = "Enter a version name.";
+        out_status = "Type a name first.";
         return false;
     }
     // Require at least one alphanumeric character in the input.
@@ -2013,7 +2018,7 @@ bool CreateVersionProfile(const std::filesystem::path& base_dir,
         }
     }
     if (!has_alnum) {
-        out_status = "Version name must include letters or numbers.";
+        out_status = "Use at least one letter or number.";
         return false;
     }
 
@@ -2067,7 +2072,7 @@ bool DeleteVersionProfile(const std::filesystem::path& base_dir,
     const auto target = (versions_root / safe_id).lexically_normal();
     std::error_code ec;
     if (!std::filesystem::exists(target, ec)) {
-        out_status = "Version folder '" + safe_id + "' is already absent.";
+        out_status = "Version folder '" + safe_id + "' is already gone.";
         return true;
     }
 
@@ -2076,23 +2081,23 @@ bool DeleteVersionProfile(const std::filesystem::path& base_dir,
     if (c_root.empty() || c_tgt.empty() ||
         c_tgt.wstring().rfind(c_root.wstring(), 0) != 0 ||
         _wcsicmp(c_tgt.c_str(), c_root.c_str()) == 0) {
-        out_status = "Refused unsafe version folder path.";
+        out_status = "Blocked invalid folder path.";
         return false;
     }
     if (!readonly_files_dir.empty()) {
         const auto c_ro = std::filesystem::weakly_canonical(readonly_files_dir, ec);
         if (!c_ro.empty() && _wcsicmp(c_tgt.c_str(), c_ro.c_str()) == 0) {
-            out_status = "Refused to delete read-only game data folder.";
+            out_status = "Won't delete your read-only game data folder.";
             return false;
         }
     }
 
     std::filesystem::remove_all(target, ec);
     if (ec) {
-        out_status = "Could not delete version '" + safe_id + "': " + ec.message();
+        out_status = "Couldn't delete version '" + safe_id + "': " + ec.message();
         return false;
     }
-    out_status = "Deleted version folder versions/" + safe_id + " (userdata & work_bins).";
+    out_status = "Deleted versions/" + safe_id + ".";
     return true;
 }
 
@@ -2215,7 +2220,7 @@ bool ExtractApkToVersionProfile(const std::filesystem::path& apk_path,
     if (res_ok && !res_st.empty()) {
         out_status += "\n" + res_st;
     }
-    out_status += "\n\nSaved to versions/" + profile_id + "/ (userdata & work_bins isolated).";
-    out_status += "\nSwitch versions anytime using the Version selector in Files & saves.";
+    out_status += "\n\nSaved to versions/" + profile_id + "/.";
+    out_status += "\nYou can switch between builds anytime from the Version dropdown.";
     return true;
 }

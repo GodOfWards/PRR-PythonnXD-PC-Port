@@ -185,8 +185,8 @@ struct ResolutionChoice {
     int h;
 };
 constexpr ResolutionChoice kResChoices[] = {
-    {L"Auto-fit monitor", 0, 0},
-    {L"1280 x 720",       1280, 720},
+    {L"Fit to screen", 0, 0},
+    {L"1280 x 720",    1280, 720},
     {L"1366 x 768",       1366, 768},
     {L"1600 x 900",       1600, 900},
     {L"1920 x 1080",      1920, 1080},
@@ -903,7 +903,7 @@ struct NewVersionPopupState {
             }
         }
         if (raw.empty() || !has_alnum) {
-            error_text = L"Enter a name using letters or numbers.";
+            error_text = L"Type a name using letters or numbers.";
             InvalidateRect(hwnd, nullptr, FALSE);
             SetFocus(ed_name);
             return false;
@@ -974,7 +974,7 @@ struct NewVersionPopupState {
 
         g.DrawString(L"New version", -1, &f_title,
                      Gdiplus::RectF(Sf(20.0f), Sf(14.0f), Sf(340.0f), Sf(26.0f)), &sf_left, &br_txt);
-        g.DrawString(L"Create a separate folder under versions/ with its own saves, libraries, APK, and data folder.",
+        g.DrawString(L"Makes a folder in versions/ so this build keeps its own saves and game files.",
                      -1, &f_sub,
                      Gdiplus::RectF(Sf(20.0f), Sf(42.0f), Sf(340.0f), Sf(32.0f)), &sf_wrap, &br_sec);
 
@@ -1001,7 +1001,7 @@ struct NewVersionPopupState {
             }
             std::wstring prev = has_alnum
                                     ? (L"Folder: versions/" + Utf8ToWide(SanitizeVersionProfileId(cur)))
-                                    : L"Example: Project Resurrection, RR3 7.6.0, My Mod";
+                                    : L"e.g. Project Resurrection, RR3 7.6.0, My Mod";
             g.DrawString(prev.c_str(), -1, has_alnum ? &f_mono : &f_sub,
                          Gdiplus::RectF(Sf(20.0f), Sf(116.0f), Sf(340.0f), Sf(20.0f)), &sf_left, &br_sec);
         }
@@ -1174,7 +1174,7 @@ bool ShowNewVersionPopup(HWND owner, HINSTANCE hinst, UINT dpi, const ThemePalet
     int y = orc.top + ((orc.bottom - orc.top) - h) / 2;
 
     EnableWindow(owner, FALSE);
-    HWND dlg = CreateWindowExW(WS_EX_DLGMODALFRAME, L"RR3NewVersionPopupWnd", L"New Version",
+    HWND dlg = CreateWindowExW(WS_EX_DLGMODALFRAME, L"RR3NewVersionPopupWnd", L"New version",
                                style, x, y, w, h, owner, nullptr, hinst, &st);
     if (!dlg) {
         EnableWindow(owner, TRUE);
@@ -1314,7 +1314,7 @@ struct UpdatePopupState {
                 return;
             }
 
-            post_progress(101, L"Extracting update files...");
+            post_progress(101, L"Unpacking update...");
             if (!ExtractUpdateZipToStaging(zip_path, staging_dir, install_dir, err)) {
                 std::error_code ec;
                 std::filesystem::remove(zip_path, ec);
@@ -1322,12 +1322,12 @@ struct UpdatePopupState {
                 return;
             }
 
-            post_progress(101, L"Restarting to apply update...");
+            post_progress(101, L"Restarting to install update...");
             if (!LaunchUpdateApplyHelper(staging_dir, zip_path, install_dir, err)) {
                 post_done(false, Utf8ToWide(err));
                 return;
             }
-            post_done(true, L"Applying update...");
+            post_done(true, L"Installing update...");
         });
     }
 
@@ -1404,7 +1404,7 @@ struct UpdatePopupState {
             DrawRoundRect(g, Sf(22.0f), Sf(76.0f), Sf(416.0f), Sf(174.0f), Sf(10.0f), cbd);
 
             std::wstring notes = rel.release_notes.empty()
-                                     ? L"A new version of Real Racing 3 PC Port is ready to install.\nYour saves, settings, and Android game files are kept untouched."
+                                     ? L"A new update is ready to install.\nYour saves, settings, and Android files won't be touched."
                                      : Utf8ToWide(rel.release_notes);
             Gdiplus::StringFormat sf_wrap;
             sf_wrap.SetAlignment(Gdiplus::StringAlignmentNear);
@@ -1431,7 +1431,7 @@ struct UpdatePopupState {
         } else if (!rel.html_url.empty()) {
             zones.push_back({{S(22), S(264), S(220), S(288)}, Btn::ReleaseLink});
             Gdiplus::SolidBrush br_lnk(ToGdip(hovered == Btn::ReleaseLink ? kColAccentHov : kColAccent));
-            g.DrawString(L"View release notes on GitHub", -1, &f_sub,
+            g.DrawString(L"Open release on GitHub", -1, &f_sub,
                          Gdiplus::RectF(Sf(22.0f), Sf(264.0f), Sf(220.0f), Sf(24.0f)), &sf_left, &br_lnk);
         }
 
@@ -1637,7 +1637,7 @@ UpdatePopupResult ShowUpdatePopup(HWND owner, HINSTANCE hinst, UINT dpi,
     int y = orc.top + ((orc.bottom - orc.top) - h) / 2;
 
     EnableWindow(owner, FALSE);
-    HWND dlg = CreateWindowExW(WS_EX_DLGMODALFRAME, L"RR3UpdatePopupWnd", L"Real Racing 3 PC — Update",
+    HWND dlg = CreateWindowExW(WS_EX_DLGMODALFRAME, L"RR3UpdatePopupWnd", L"Real Racing 3 PC Update",
                                style, x, y, w, h, owner, nullptr, hinst, &st);
     if (!dlg) {
         EnableWindow(owner, TRUE);
@@ -2455,7 +2455,7 @@ public:
             g.DrawLine(&rail_div, Sf(16.0f), Sf(428.0f), Sf(static_cast<float>(kSidebarW - 16)), Sf(428.0f));
             Gdiplus::SolidBrush dot(ToGdip(ready ? kColGreen : kColAmber));
             g.FillEllipse(&dot, Sf(20.0f), Sf(447.0f), Sf(7.0f), Sf(7.0f));
-            draw_txt(35, 440, 165, 22, ready ? L"Ready to launch" : L"Game files needed", f_sub, br_sec);
+            draw_txt(35, 440, 165, 22, ready ? L"Ready to play" : L"Missing game files", f_sub, br_sec);
 
             DrawButton(g, f_body_semi, 16, 470, kSidebarW - 32, 38, L"Play", HitKind::BtnPlay, 0, true);
             DrawButton(g, f_sub, 16, 516, 88, 28, L"Save", HitKind::BtnSave);
@@ -2493,7 +2493,7 @@ public:
                        Sf(static_cast<float>(kContentX + kContentW)), Sf(544.0f));
             Gdiplus::SolidBrush dot(ToGdip(ready ? kAltCrimson : kAltMagenta));
             g.FillEllipse(&dot, Sf(static_cast<float>(kContentX + 2)), Sf(572.0f), Sf(8.0f), Sf(8.0f));
-            draw_txt(kContentX + 18, 560, 210, 32, ready ? L"Ready to launch" : L"Game files needed", f_sub_semi, br_text);
+            draw_txt(kContentX + 18, 560, 210, 32, ready ? L"Ready to play" : L"Missing game files", f_sub_semi, br_text);
 
             DrawButton(g, f_sub,       kContentX + 230, 558, 84,  34, L"Reset", HitKind::BtnReset);
             DrawButton(g, f_sub,       kContentX + 322, 558, 84,  34, L"Save",  HitKind::BtnSave);
@@ -2533,16 +2533,16 @@ public:
             draw_txt(kContentX + 16, 188, 200, 52, L"V-Sync", pal.alt ? f_body_semi : f_body, br_card_txt);
             DrawToggleSwitch(g, kContentX + kContentW - 60, 202, sp_vsync.val, HitKind::ToggleVsync);
 
-            draw_txt(kContentX + 16, 240, 200, 52, L"Frame rate cap", pal.alt ? f_body_semi : f_body, br_card_txt);
+            draw_txt(kContentX + 16, 240, 200, 52, L"FPS limit", pal.alt ? f_body_semi : f_body, br_card_txt);
             DrawDropdownButton(g, f_body, kContentX + 336, 250, 176, 32, kFpsChoices[fps_idx].label, HitKind::DropFps);
 
-            draw_txt(kContentX + 16, 298, 240, 20, L"Menu frame rate", pal.alt ? f_body_semi : f_body, br_card_txt);
-            draw_txt(kContentX + 16, 318, 280, 18, L"Remove the 30 FPS menu limit", f_sub, br_card_sub);
+            draw_txt(kContentX + 16, 298, 240, 20, L"Unlock menu FPS", pal.alt ? f_body_semi : f_body, br_card_txt);
+            draw_txt(kContentX + 16, 318, 280, 18, L"Lift the 30 FPS cap in menus", f_sub, br_card_sub);
             DrawToggleSwitch(g, kContentX + kContentW - 60, 306, sp_menu_fps.val, HitKind::ToggleMenuFps);
 
             // In-game shortcut hints
             DrawMiniKeycap(g, f_mono, kContentX, 368, 34, L"F10");
-            draw_txt(kContentX + 42, 368, 148, 22, L"Cycle window mode", f_sub, pal.alt ? br_text : br_mut);
+            draw_txt(kContentX + 42, 368, 148, 22, L"Switch window mode", f_sub, pal.alt ? br_text : br_mut);
             DrawMiniKeycap(g, f_mono, kContentX + 206, 368, 34, L"F11");
             draw_txt(kContentX + 248, 368, 160, 22, L"Toggle fullscreen", f_sub, pal.alt ? br_text : br_mut);
         } else if (active_tab == 1) {
@@ -2565,11 +2565,11 @@ public:
             DrawToggleSwitch(g, kContentX + kContentW - 60, 254, sp_verbose.val, HitKind::ToggleVerbose);
 
             draw_txt(kContentX + 16, 300, 260, 20, L"Online mode", pal.alt ? f_body_semi : f_body, br_card_txt);
-            draw_txt(kContentX + 16, 322, 430, 18, L"Allow internet access for private servers (Project Resurrection)", f_sub, br_card_sub);
+            draw_txt(kContentX + 16, 322, 430, 18, L"Connect to custom servers like Project Resurrection", f_sub, br_card_sub);
             DrawToggleSwitch(g, kContentX + kContentW - 60, 310, sp_online_mode.val, HitKind::ToggleOnlineMode);
 
             draw_txt(kContentX + 16, 360, 260, 20, L"Discord Rich Presence", pal.alt ? f_body_semi : f_body, br_card_txt);
-            draw_txt(kContentX + 16, 382, 430, 18, L"Show Real Racing 3 PC Port activity on your Discord profile", f_sub, br_card_sub);
+            draw_txt(kContentX + 16, 382, 430, 18, L"Show what you're playing on your Discord profile", f_sub, br_card_sub);
             DrawToggleSwitch(g, kContentX + kContentW - 60, 370, sp_discord_rpc.val, HitKind::ToggleDiscordRpc);
         } else if (active_tab == 2) {
             // Section: Keyboard
@@ -2600,14 +2600,14 @@ public:
                 const int pri_slot = r * 2;
                 const bool pri_wait = (listening_key_slot == pri_slot);
                 const std::string& pri_val = cfg.*(kKeyActions[r].primary);
-                std::wstring pri_txt = pri_wait ? L"Press key..." : (pri_val.empty() ? L"—" : Utf8ToWide(pri_val));
+                std::wstring pri_txt = pri_wait ? L"Press key..." : (pri_val.empty() ? L"-" : Utf8ToWide(pri_val));
                 DrawKeycapButton(g, f_mono_semi, kContentX + 164, ry + 4, 166, 25,
                                  pri_txt.c_str(), HitKind::KeyBind, pri_slot, pri_wait, !pri_wait && pri_val.empty());
 
                 const int sec_slot = r * 2 + 1;
                 const bool sec_wait = (listening_key_slot == sec_slot);
                 const std::string& sec_val = cfg.*(kKeyActions[r].secondary);
-                std::wstring sec_txt = sec_wait ? L"Press key / Del" : (sec_val.empty() ? L"—" : Utf8ToWide(sec_val));
+                std::wstring sec_txt = sec_wait ? L"Press key / Del" : (sec_val.empty() ? L"-" : Utf8ToWide(sec_val));
                 DrawKeycapButton(g, f_mono_semi, kContentX + 344, ry + 4, 166, 25,
                                  sec_txt.c_str(), HitKind::KeyBind, sec_slot, sec_wait, !sec_wait && sec_val.empty());
             }
@@ -2632,7 +2632,7 @@ public:
             Gdiplus::StringFormat sf_wrap;
             sf_wrap.SetAlignment(Gdiplus::StringAlignmentNear);
             sf_wrap.SetLineAlignment(Gdiplus::StringAlignmentNear);
-            g.DrawString(L"Each folder in versions/<name> keeps its own userdata, work_bins, APK, and data folder separate. Original files stay untouched.",
+            g.DrawString(L"Each version gets its own folder in versions/ so saves and binaries don't mix. Your original files stay untouched.",
                          -1, &f_sub,
                          Gdiplus::RectF(Sf(static_cast<float>(kContentX)), Sf(56.0f),
                                         Sf(static_cast<float>(kContentW)), Sf(34.0f)),
@@ -2681,7 +2681,7 @@ public:
             sf_path.SetTrimming(Gdiplus::StringTrimmingEllipsisPath);
             draw_txt(kContentX + 16, 338, kContentW - 32, 20, save_path.c_str(), f_mono, br_card_txt, &sf_path);
             draw_txt(kContentX + 16, 360, kContentW - 32, 20,
-                     L"Supports character.2.dat or .zip backups. Existing saves are backed up first.", f_sub, br_card_sub);
+                     L"Import character.2.dat or a .zip backup. Your current save gets backed up first.", f_sub, br_card_sub);
 
             DrawButton(g, f_sub_semi, kContentX + 16,  406, 160, 34, L"Import save", HitKind::BtnImportSave);
             DrawButton(g, f_sub_semi, kContentX + 184, 406, 160, 34, L"Export save", HitKind::BtnExportSave);
@@ -2713,9 +2713,9 @@ public:
             std::wstring app_hdr = L"Real Racing 3 PC Port  v" + Utf8ToWide(effective_version);
             draw_txt(kContentX + 68, 80, kContentW - 84, 22, app_hdr.c_str(), f_brand, br_card_txt);
             draw_txt(kContentX + 68, 104, kContentW - 84, 18,
-                     L"Created by paithon_xd · Unofficial native Windows PC port", f_sub, br_card_sub);
+                     L"By paithon_xd · Unofficial Windows port of Real Racing 3", f_sub, br_card_sub);
 
-            DrawButton(g, f_sub_semi, kContentX + 16,  148, 244, 34, L"GitHub Repository", HitKind::BtnAboutGithub);
+            DrawButton(g, f_sub_semi, kContentX + 16,  148, 244, 34, L"View on GitHub", HitKind::BtnAboutGithub);
             DrawButton(g, f_sub_semi, kContentX + 268, 148, 244, 34, L"Buy Me a Coffee", HitKind::BtnAboutDonate, 0, false, true);
 
             // Section: Open-source credits (y=208..496)
@@ -2727,12 +2727,12 @@ public:
                 const wchar_t* license;
             };
             static constexpr CreditRow kCredits[] = {
-                {L"Dynarmic",          L"ARM64 dynamic recompiler (CPU emulation)",     L"BSD-0 / MIT"},
-                {L"ANGLE",             L"OpenGL ES 2.0/3.0 to Direct3D 11 backend",     L"BSD-3"},
-                {L"SDL2",              L"Windowing, audio, keyboard & gamepad input",   L"zlib"},
-                {L"zlib",              L"APK, save backup & asset decompression",       L"zlib"},
-                {L"Boost",             L"Header-only C++ libraries (Dynarmic)",         L"BSL-1.0"},
-                {L"rg_etc1 & stb",     L"ETC1 texture & PNG image decoding",            L"Public Domain"},
+                {L"Dynarmic",          L"ARM64 CPU recompiler",                       L"BSD-0 / MIT"},
+                {L"ANGLE",             L"Runs OpenGL ES on Direct3D 11",              L"BSD-3"},
+                {L"SDL2",              L"Window, audio, keyboard, and controller",    L"zlib"},
+                {L"zlib",              L"Decompresses APKs, saves, and assets",       L"zlib"},
+                {L"Boost",             L"C++ utilities used by Dynarmic",             L"BSL-1.0"},
+                {L"rg_etc1 & stb",     L"ETC1 texture and PNG decoding",              L"Public Domain"},
             };
             const int cred_top = 234;
             const int cred_row_h = 44;
@@ -2749,7 +2749,7 @@ public:
             }
 
             draw_txt(kContentX, 506, kContentW, 20,
-                     L"Real Racing 3 is a trademark of Electronic Arts Inc. This port ships no EA assets.",
+                     L"Real Racing 3 is a trademark of Electronic Arts Inc. No EA game files are included.",
                      f_sub, pal.alt ? br_sec : br_mut);
         }
 
@@ -2956,7 +2956,7 @@ public:
                 listening_key_slot = (listening_key_slot == idx) ? -1 : idx;
                 if (listening_key_slot >= 0) {
                     const bool is_sec = (listening_key_slot % 2) == 1;
-                    SetToast(is_sec ? L"Press key to bind · Del to clear" : L"Press a key to bind", kColAmber);
+                    SetToast(is_sec ? L"Press any key (Del to clear)" : L"Press any key", kColAmber);
                 } else {
                     SetToast(L"");
                 }
@@ -2985,15 +2985,15 @@ public:
                 cfg.key_pause_2 = def.key_pause_2;
                 PopulateEditsFromConfig();
                 dirty = true;
-                SetToast(L"Keys reset", kColGreen);
+                SetToast(L"Controls reset", kColGreen);
                 break;
             }
             case HitKind::BtnBrowseApk: {
                 std::filesystem::path p;
-                if (PickFileDialog(hwnd, L"Select Real Racing 3 APK",
+                if (PickFileDialog(hwnd, L"Pick a Real Racing 3 APK",
                                    L"Android APK (*.apk)\0*.apk\0All Files (*.*)\0*.*\0", p)) {
                     SetWindowTextW(ed_apk, p.c_str());
-                    SetToast(L"Click Extract to install APK");
+                    SetToast(L"Click Extract to unpack APK");
                 }
                 break;
             }
@@ -3001,14 +3001,14 @@ public:
                 const std::string chosen_apk = ReadEditText(ed_apk);
                 const std::string chosen_data = ReadEditText(ed_data);
                 if (chosen_apk.empty()) {
-                    SetToast(L"Select a Real Racing 3 APK first", kColRed);
+                    SetToast(L"Pick an APK file first", kColRed);
                     break;
                 }
                 const std::string saved_apk = cfg.apk_path;
                 const std::string saved_ro = cfg.readonly_files_dir;
                 cfg.readonly_files_dir = chosen_data;
 
-                SetToast(L"Extracting libraries...");
+                SetToast(L"Unpacking APK...");
                 UpdateWindow(hwnd);
                 std::string profile_id;
                 std::string st;
@@ -3023,10 +3023,10 @@ public:
                 if (ok) {
                     SaveConfig(config_path, cfg);
                     SetToast(L"Ready: " + Utf8ToWide(profile_id), kColGreen);
-                    MessageBoxW(hwnd, Utf8ToWide(st).c_str(), L"Extraction complete", MB_OK | MB_ICONINFORMATION);
+                    MessageBoxW(hwnd, Utf8ToWide(st).c_str(), L"APK unpacked", MB_OK | MB_ICONINFORMATION);
                 } else {
-                    SetToast(L"Extraction failed", kColRed);
-                    MessageBoxW(hwnd, Utf8ToWide(st).c_str(), L"Extraction failed", MB_OK | MB_ICONERROR);
+                    SetToast(L"Couldn't unpack APK", kColRed);
+                    MessageBoxW(hwnd, Utf8ToWide(st).c_str(), L"Couldn't unpack APK", MB_OK | MB_ICONERROR);
                 }
                 StartAnimTimer();
                 InvalidateRect(hwnd, nullptr, FALSE);
@@ -3034,7 +3034,7 @@ public:
             }
             case HitKind::BtnBrowseData: {
                 std::filesystem::path dir;
-                if (PickFolderDialog(hwnd, L"Select com.ea.games.r3_row folder", dir)) {
+                if (PickFolderDialog(hwnd, L"Pick your com.ea.games.r3_row folder", dir)) {
                     std::filesystem::path norm;
                     std::string st;
                     if (NormalizeGameDataDir(dir, norm, st)) {
@@ -3043,9 +3043,9 @@ public:
                         SaveVersionProfileMeta(GetPortBaseDir(), cfg.active_version, cfg);
                         data_status = CheckGameDataStatus(cfg);
                         SaveConfig(config_path, cfg);
-                        SetToast(L"Data folder verified", kColGreen);
+                        SetToast(L"Data folder set", kColGreen);
                     } else {
-                        SetToast(L".depot folder not found", kColRed);
+                        SetToast(L"No .depot folder found", kColRed);
                         MessageBoxW(hwnd, Utf8ToWide(st).c_str(), L"Data folder", MB_OK | MB_ICONWARNING);
                     }
                 }
@@ -3067,13 +3067,13 @@ public:
                                                               ? GetPortBaseDir()
                                                               : (GetPortBaseDir() / "versions" / target_id);
                 std::wstring msg =
-                    L"Delete version \"" + target_disp + L"\"?\n\n" +
+                    L"Delete \"" + target_disp + L"\"?\n\n" +
                     (target_id.empty()
-                         ? (L"• userdata:\n  " + Utf8ToWide(cfg.userdata_dir) + L"\n• work_bins:\n  " +
+                         ? (L"This removes:\n" + Utf8ToWide(cfg.userdata_dir) + L"\n" +
                             (GetPortBaseDir() / "work_bins").wstring())
-                         : (L"• Version folder (userdata & work_bins):\n  " + target_root.wstring())) +
-                    L"\n\nOther versions are untouched. Export your save first if you want to keep progress.";
-                int ans = MessageBoxW(hwnd, msg.c_str(), L"Delete version folder",
+                         : (L"This removes:\n" + target_root.wstring())) +
+                    L"\n\nYour other versions won't be touched. Export your save first if you want to keep it.";
+                int ans = MessageBoxW(hwnd, msg.c_str(), L"Delete version",
                                       MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2);
                 if (ans == IDYES) {
                     std::string st;
@@ -3154,7 +3154,7 @@ public:
                 sp_auto_update.target = cfg.auto_install_updates ? 1.0f : 0.0f;
                 dirty = true;
                 SaveConfig(config_path, cfg);
-                SetToast(cfg.auto_install_updates ? L"Auto-update enabled" : L"Auto-update off", kColGreen);
+                SetToast(cfg.auto_install_updates ? L"Auto-update on" : L"Auto-update off", kColGreen);
                 StartAnimTimer();
                 break;
             case HitKind::BtnCheckUpdate:
@@ -3194,7 +3194,7 @@ public:
                 sp_auto_update.target = cfg.auto_install_updates ? 1.0f : 0.0f;
                 dirty = true;
                 UpdateTabVisibility();
-                SetToast(L"Defaults restored", kColGreen);
+                SetToast(L"Reset to defaults", kColGreen);
                 StartAnimTimer();
                 break;
             }
@@ -3208,7 +3208,7 @@ public:
                 bool ok = SaveConfig(config_path, cfg);
                 data_status = CheckGameDataStatus(cfg);
                 dirty = !ok;
-                SetToast(ok ? L"Saved" : L"Save failed", ok ? kColGreen : kColRed);
+                SetToast(ok ? L"Settings saved" : L"Couldn't save settings", ok ? kColGreen : kColRed);
                 break;
             }
             case HitKind::BtnPlay: {
@@ -3225,7 +3225,7 @@ public:
                     sp_nav_y.target = 3.0f;
                     UpdateTabVisibility();
                     StartAnimTimer();
-                    SetToast(L"Add Android game files first", kColAmber);
+                    SetToast(L"Set up your Android game files first", kColAmber);
                     break;
                 }
                 if (data_status.is_project_resurrection && !data_status.has_depot && !cfg.online_mode) {
