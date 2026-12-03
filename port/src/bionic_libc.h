@@ -32,6 +32,35 @@ struct BionicStat64 {
 };
 static_assert(sizeof(BionicStat64) == 128, "AArch64 struct stat must be 128 bytes");
 
+// Exact ARMv7 (armeabi-v7a) Android Bionic struct stat (104 bytes).
+struct BionicStat32 {
+    uint64_t st_dev;
+    uint32_t __pad0;
+    uint32_t __st_ino;
+    uint32_t st_mode;
+    uint32_t st_nlink;
+    uint32_t st_uid;
+    uint32_t st_gid;
+    uint64_t st_rdev;
+    uint32_t __pad3;
+    uint32_t __pad3b;
+    int64_t  st_size;
+    uint32_t st_blksize;
+    uint32_t __pad4;
+    uint64_t st_blocks;
+    uint32_t st_atime_sec;
+    uint32_t st_atime_nsec;
+    uint32_t st_mtime_sec;
+    uint32_t st_mtime_nsec;
+    uint32_t st_ctime_sec;
+    uint32_t st_ctime_nsec;
+    uint64_t st_ino;
+};
+static_assert(sizeof(BionicStat32) == 104, "ARM32 Bionic struct stat must be 104 bytes");
+static_assert(offsetof(BionicStat32, st_mode) == 16, "ARM32 st_mode offset mismatch");
+static_assert(offsetof(BionicStat32, st_size) == 48, "ARM32 st_size offset mismatch");
+static_assert(offsetof(BionicStat32, st_ino) == 96, "ARM32 st_ino offset mismatch");
+
 // Exact AArch64 Linux/Bionic struct dirent.
 struct BionicDirent {
     uint64_t d_ino;
@@ -47,6 +76,7 @@ using CustomDlResolverFn = std::function<uint64_t(const std::string& lib_name, c
 class BionicRuntime {
 public:
     BionicRuntime(CpuRuntime& cpu, ElfLoader& loader, LayeredVfs& vfs);
+    ~BionicRuntime();
 
     // Registers all Bionic libc, libm, pthread, sem, dlfcn, android_log, and offline socket symbols.
     void RegisterAll();
@@ -79,4 +109,5 @@ private:
     bool online_mode_ = false;
     uint64_t menu_usleep_lo_ = 0;
     uint64_t menu_usleep_hi_ = 0;
+    uint8_t* data_page_ = nullptr;
 };

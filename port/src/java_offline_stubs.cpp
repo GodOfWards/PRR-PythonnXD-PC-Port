@@ -539,7 +539,20 @@ void RegisterOfflineStubs(ElfLoader& loader, FakeJvm& jvm, FiremintRuntime& fire
     }
     jvm.RegisterJniClass(JniClassDef{"android/app/Activity", "android/content/Context"});
     jvm.RegisterJniClass(JniClassDef{"android/content/res/AssetManager"});
-    jvm.RegisterJniClass(JniClassDef{"com/firemonkeys/cloudcellapi/CC_Activity", "android/app/Activity"});
+    {
+        JniClassDef d;
+        d.name = "com/firemonkeys/cloudcellapi/CC_Activity";
+        d.super_name = "android/app/Activity";
+        d.static_methods["getNetworkConnectivity"] = [online](FakeJvm&, uint64_t, const auto&) {
+            return JniVal::Int(online ? 2 : 1); // CONNECTION_TYPE_WIFI=2, CONNECTION_TYPE_NONE=1
+        };
+        d.static_methods["getMobileNetworkGeneration"] = [](FakeJvm&, uint64_t, const auto&) { return JniVal::Int(0); };
+        d.static_methods["getActivity"] = [&firemint](FakeJvm&, uint64_t, const auto&) {
+            return JniVal::Obj(firemint.MainActivityHandle());
+        };
+        d.static_methods["canCallSuspendResume"] = [](FakeJvm&, uint64_t, const auto&) { return JniVal::Void(); };
+        jvm.RegisterJniClass(std::move(d));
+    }
 
     // NetworkStatusMonitor (CONNECTION_TYPE_NONE=1, CONNECTION_TYPE_WIFI=2)
     {
@@ -705,19 +718,25 @@ void RegisterOfflineStubs(ElfLoader& loader, FakeJvm& jvm, FiremintRuntime& fire
             }
             if (st->posted.exchange(true)) return JniVal::Void();
 
-            const uint64_t err_cb = loader.FindExport("Java_com_firemonkeys_cloudcellapi_HttpRequest_errorCallback");
-            const uint64_t hdr_cb = loader.FindExport("Java_com_firemonkeys_cloudcellapi_HttpRequest_headerCallback");
-            const uint64_t data_cb = loader.FindExport("Java_com_firemonkeys_cloudcellapi_HttpRequest_dataCallback");
-            const uint64_t done_cb = loader.FindExport("Java_com_firemonkeys_cloudcellapi_HttpRequest_completeCallback");
+            uint64_t err_cb = loader.FindExport("Java_com_firemonkeys_cloudcellapi_HttpRequest_errorCallback");
+            uint64_t hdr_cb = loader.FindExport("Java_com_firemonkeys_cloudcellapi_HttpRequest_headerCallback");
+            uint64_t data_cb = loader.FindExport("Java_com_firemonkeys_cloudcellapi_HttpRequest_dataCallback");
+            uint64_t done_cb = loader.FindExport("Java_com_firemonkeys_cloudcellapi_HttpRequest_completeCallback");
+            if (!err_cb) err_cb = loader.FindExport("Java_com_firemonkeys_cloudcellapi_CC_1HttpRequest_1Class_errorCallback");
+            if (!hdr_cb) hdr_cb = loader.FindExport("Java_com_firemonkeys_cloudcellapi_CC_1HttpRequest_1Class_headerCallback");
+            if (!data_cb) data_cb = loader.FindExport("Java_com_firemonkeys_cloudcellapi_CC_1HttpRequest_1Class_dataCallback");
+            if (!done_cb) done_cb = loader.FindExport("Java_com_firemonkeys_cloudcellapi_CC_1HttpRequest_1Class_completeCallback");
 
             if (!online) {
                 if (err_cb) {
                     j.PinHandle(self);
                     firemint.PostGlCallback([&j, err_cb, self, st]() {
                         if (!st->closed.load(std::memory_order_acquire)) {
-                            j.Cpu().CallGuest(err_cb, {
-                                j.GetJniEnvGuestPtr(), self,
-                                static_cast<uint64_t>(st->native_ptr), static_cast<uint64_t>(-1LL)
+                            j.Cpu().CallGuestTyped(err_cb, {
+                                GuestCallArg::Ptr(j.GetJniEnvGuestPtr()),
+                                GuestCallArg::Ptr(self),
+                                GuestCallArg::U64(static_cast<uint64_t>(st->native_ptr)),
+                                GuestCallArg::I32(-1)
                             });
                         }
                     });
@@ -738,23 +757,32 @@ void RegisterOfflineStubs(ElfLoader& loader, FakeJvm& jvm, FiremintRuntime& fire
                     const uint64_t env = j.GetJniEnvGuestPtr();
                     const uint64_t nptr = static_cast<uint64_t>(st->native_ptr);
                     if (!result->network_ok) {
-                        if (err_cb) j.Cpu().CallGuest(err_cb, {env, self, nptr, static_cast<uint64_t>(-1LL)});
+                        if (err_cb) {
+                            j.Cpu().CallGuestTyped(err_cb, {
+                                GuestCallArg::Ptr(env), GuestCallArg::Ptr(self),
+                                GuestCallArg::U64(nptr), GuestCallArg::I32(-1)
+                            });
+                        }
                         return;
                     }
                     if (hdr_cb) {
                         auto hmap = std::make_shared<JavaHeaderMapState>();
                         hmap->entries = result->resp_headers;
                         uint64_t map_obj = j.NewObjectInstance("java/util/Map", hmap);
-                        j.Cpu().CallGuest(hdr_cb, {
-                            env, self, nptr,
-                            static_cast<uint64_t>(static_cast<uint32_t>(result->content_length)),
-                            map_obj
+                        j.Cpu().CallGuestTyped(hdr_cb, {
+                            GuestCallArg::Ptr(env), GuestCallArg::Ptr(self),
+                            GuestCallArg::U64(nptr),
+                            GuestCallArg::I32(static_cast<int32_t>(result->content_length)),
+                            GuestCallArg::Ptr(map_obj)
                         });
                     }
                     if (st->closed.load(std::memory_order_acquire)) return;
                     if (st->fail_on_error_status && result->http_status >= 400) {
                         if (err_cb) {
-                            j.Cpu().CallGuest(err_cb, {env, self, nptr, static_cast<uint64_t>(result->http_status)});
+                            j.Cpu().CallGuestTyped(err_cb, {
+                                GuestCallArg::Ptr(env), GuestCallArg::Ptr(self),
+                                GuestCallArg::U64(nptr), GuestCallArg::I32(result->http_status)
+                            });
                         }
                         return;
                     }
@@ -764,12 +792,19 @@ void RegisterOfflineStubs(ElfLoader& loader, FakeJvm& jvm, FiremintRuntime& fire
                             if (st->closed.load(std::memory_order_acquire)) return;
                             const size_t n = std::min(cap, result->resp_body.size() - off);
                             uint64_t jba = j.NewByteArray(result->resp_body.data() + off, n);
-                            j.Cpu().CallGuest(data_cb, {env, self, nptr, jba, static_cast<uint64_t>(n)});
+                            j.Cpu().CallGuestTyped(data_cb, {
+                                GuestCallArg::Ptr(env), GuestCallArg::Ptr(self),
+                                GuestCallArg::U64(nptr), GuestCallArg::Ptr(jba),
+                                GuestCallArg::I32(static_cast<int32_t>(n))
+                            });
                         }
                     }
                     if (st->closed.load(std::memory_order_acquire)) return;
                     if (done_cb) {
-                        j.Cpu().CallGuest(done_cb, {env, self, nptr, static_cast<uint64_t>(result->http_status)});
+                        j.Cpu().CallGuestTyped(done_cb, {
+                            GuestCallArg::Ptr(env), GuestCallArg::Ptr(self),
+                            GuestCallArg::U64(nptr), GuestCallArg::I32(result->http_status)
+                        });
                     }
                 });
             }).detach();
@@ -797,7 +832,10 @@ void RegisterOfflineStubs(ElfLoader& loader, FakeJvm& jvm, FiremintRuntime& fire
             auto st = get_req(j, self);
             return JniVal::Int(st ? st->timeout_ms : 30000);
         };
+        JniClassDef legacy_http = d;
+        legacy_http.name = "com/firemonkeys/cloudcellapi/CC_HttpRequest_Class";
         jvm.RegisterJniClass(std::move(d));
+        jvm.RegisterJniClass(std::move(legacy_http));
     }
 
     // Cloudcell logging
@@ -828,6 +866,9 @@ void RegisterOfflineStubs(ElfLoader& loader, FakeJvm& jvm, FiremintRuntime& fire
         uint64_t inst = jvm.NewObjectInstance("com/firemonkeys/cloudcellapi/AndroidAccountManager");
         jvm.PinHandle(inst);
         d.static_methods["getInstance"] = [inst](FakeJvm&, uint64_t, const auto&) { return JniVal::Obj(inst); };
+        d.methods["Constructor"] = [](FakeJvm&, uint64_t, const auto&) { return JniVal::Void(); };
+        d.methods["IsLoggedIn"] = [](FakeJvm&, uint64_t, const auto&) { return JniVal::Bool(false); };
+        d.methods["Login"] = [](FakeJvm&, uint64_t, const auto&) { return JniVal::Void(); };
         d.methods["isLoggedIn"] = [](FakeJvm&, uint64_t, const auto&) { return JniVal::Bool(false); };
         d.methods["getAccountName"] = [](FakeJvm& j, uint64_t, const auto&) { return JniVal::Obj(j.NewStringUtf("")); };
         d.methods["getAccountType"] = [](FakeJvm& j, uint64_t, const auto&) { return JniVal::Obj(j.NewStringUtf("")); };
@@ -924,8 +965,20 @@ void RegisterOfflineStubs(ElfLoader& loader, FakeJvm& jvm, FiremintRuntime& fire
         "com/ea/nimble/NimbleLocalNotifications",
         "com/ea/nimble/pushtng/IPushNotification",
         "com/ea/nimble/pushtng/PushNotification",
+        "com/firemint/realracing/Fiksu",
+        "com/firemint/realracing/NimbleManager",
         "com/firemint/realracing/GoogleNativeAdManager",
         "com/firemint/realracing/LocalNotificationsCenter",
+        "com/firemonkeys/cloudcellapi/UserInterfaceManager_Class",
+        "com/firemonkeys/cloudcellapi/CC_AmazonStoreWorker_Class",
+        "com/firemonkeys/cloudcellapi/CC_AppPromptManager_Class",
+        "com/firemonkeys/cloudcellapi/CC_FacebookWorker_Class",
+        "com/firemonkeys/cloudcellapi/CC_GCM_Helper_Class",
+        "com/firemonkeys/cloudcellapi/CC_GoogleAdManager_Class",
+        "com/firemonkeys/cloudcellapi/CC_GooglePlusWorker_Class",
+        "com/firemonkeys/cloudcellapi/CC_GoogleStoreServiceV3_Class",
+        "com/firemonkeys/cloudcellapi/Consts",
+        "com/firemonkeys/cloudcellapi/util/SkuDetails",
         "com/glu/plugins/gluanalytics/AnalyticsFactory",
         "com/glu/plugins/gluanalytics/GeoLocation",
         "com/glu/plugins/gluanalytics/PerfMeasure",
@@ -939,10 +992,44 @@ void RegisterOfflineStubs(ElfLoader& loader, FakeJvm& jvm, FiremintRuntime& fire
     for (const char* nm : kStubClasses) {
         JniClassDef d;
         d.name = nm;
+        auto noop = [](FakeJvm&, uint64_t, const auto&) { return JniVal::Void(); };
+        auto ret_false = [](FakeJvm&, uint64_t, const auto&) { return JniVal::Bool(false); };
+        auto ret_empty = [](FakeJvm& j, uint64_t, const auto&) { return JniVal::Obj(j.NewStringUtf("")); };
         if (std::string(nm) == "com/ea/nimble/bridge/NimbleCppComponentRegistrar") {
-            d.static_methods["register"] = [](FakeJvm&, uint64_t, const auto&) { return JniVal::Void(); };
+            d.static_methods["register"] = noop;
+        } else if (std::string(nm) == "com/firemint/realracing/Fiksu") {
+            d.static_methods["initialize"] = noop;
+            d.static_methods["uploadPurchaseEvent"] = noop;
+            d.static_methods["updateClientID"] = noop;
+        } else if (std::string(nm) == "com/firemint/realracing/NimbleManager") {
+            d.static_methods["setEnableTracking"] = noop;
+            d.static_methods["uploadMtxEvent"] = noop;
+            d.static_methods["getEADeviceID"] = ret_empty;
+            d.static_methods["getSynergyID"] = ret_empty;
+        } else if (std::string(nm) == "com/firemonkeys/cloudcellapi/CC_FacebookWorker_Class") {
+            d.methods["Constructor"] = noop;
+            d.methods["GetSessionValid"] = ret_false;
+            d.methods["GetLoginInProgress"] = ret_false;
+            d.methods["Login"] = noop;
+            d.methods["Logout"] = noop;
+        } else if (std::string(nm) == "com/firemonkeys/cloudcellapi/CC_GooglePlusWorker_Class") {
+            d.methods["Constructor"] = noop;
+            d.methods["GetLoginInProgress"] = ret_false;
+            d.methods["GetSessionValid"] = ret_false;
+            d.methods["GetSessionChanged"] = ret_false;
+            d.methods["GetPersonId"] = ret_empty;
+            d.methods["GetPersonName"] = ret_empty;
+            d.methods["Login"] = noop;
+            d.methods["Logout"] = noop;
+        } else if (std::string(nm) == "com/firemonkeys/cloudcellapi/CC_GoogleStoreServiceV3_Class" ||
+                   std::string(nm) == "com/firemonkeys/cloudcellapi/CC_GoogleAdManager_Class") {
+            d.methods["Constructor"] = noop;
+        } else if (std::string(nm) == "com/firemonkeys/cloudcellapi/CC_GCM_Helper_Class") {
+            d.methods["setSenderID"] = noop;
+            d.methods["RegisterApplicationForPushNotifications"] = noop;
+        } else if (std::string(nm) == "com/firemonkeys/cloudcellapi/Consts") {
+            d.static_methods["enableLog"] = noop;
         } else if (std::string(nm) == "com/firemint/realracing/LocalNotificationsCenter") {
-            auto noop = [](FakeJvm&, uint64_t, const auto&) { return JniVal::Void(); };
             d.static_methods["showNotification"] = noop;
             d.static_methods["CancelAllNotifications"] = noop;
             d.static_methods["CancelNotification"] = noop;

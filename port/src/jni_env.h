@@ -91,6 +91,20 @@ struct JniObject {
     std::string array_elem_class;
     void* external_direct_ptr = nullptr;
     size_t direct_capacity = 0;
+
+    // Low-4GB guest-accessible mirror buffers for Arm32 (allocated via owner_cpu->AllocGuestMem)
+    CpuRuntime* owner_cpu = nullptr;
+    void* guest_utf8 = nullptr;
+    void* guest_utf16 = nullptr;
+    void* guest_bytes = nullptr;
+    size_t guest_bytes_cap = 0;
+
+    ~JniObject();
+    void* DirectDataPtr() {
+        if (external_direct_ptr) return external_direct_ptr;
+        if (guest_bytes) return guest_bytes;
+        return static_cast<void*>(bytes.data());
+    }
 };
 
 class FakeJvm {
@@ -180,17 +194,23 @@ private:
     CpuRuntime& cpu_;
 
     // Guest-readable JNI tables (236 slots for JNINativeInterface + 8 slots for JNIInvokeInterface)
+    void* table_mem_ = nullptr;
     uint64_t* env_vtable_ = nullptr;
     uint64_t* vm_vtable_ = nullptr;
     uint64_t* env_instance_ = nullptr; // points to env_vtable_
     uint64_t* vm_instance_ = nullptr;  // points to vm_vtable_
+    uint32_t* env_vtable32_ = nullptr;
+    uint32_t* vm_vtable32_ = nullptr;
+    uint32_t* env_instance32_ = nullptr;
+    uint32_t* vm_instance32_ = nullptr;
     uint64_t jni_env_ptr_ = 0;
     uint64_t java_vm_ptr_ = 0;
 
     mutable std::mutex mtx_;
-    uint64_t next_handle_ = 0x10000001ULL;
-    uint64_t next_mid_ = 0x20000001ULL;
-    uint64_t next_fid_ = 0x30000001ULL;
+    // Keep opaque JNI handles above 0x70000000 so they fit in signed 32-bit int and never collide with Low4GbArena.
+    uint64_t next_handle_ = 0x71000001ULL;
+    uint64_t next_mid_ = 0x75000001ULL;
+    uint64_t next_fid_ = 0x79000001ULL;
 
     std::unordered_map<uint64_t, std::shared_ptr<JniObject>> objects_;
     std::unordered_map<std::string, JniClassDef> classes_;

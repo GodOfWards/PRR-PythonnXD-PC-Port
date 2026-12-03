@@ -494,7 +494,7 @@ bool EnsureApkResExtracted(const std::filesystem::path& apk_path,
         std::string entry_name(reinterpret_cast<const char*>(cd.data() + pos + 46), name_len);
         pos += 46 + name_len + extra_len + comment_len;
 
-        if (entry_name == "res/xR.zip") {
+        if (entry_name == "res/xR.zip" || entry_name == "res/raw/res.zip") {
             hit = {entry_name, method, comp_sz, uncomp_sz, lfh_off};
             found_exact = true;
             break;
@@ -507,7 +507,7 @@ bool EnsureApkResExtracted(const std::filesystem::path& apk_path,
     }
 
     if (hit.name.empty()) {
-        out_status = "No embedded resource zip (res/xR.zip) found in APK.";
+        out_status = "No embedded resource zip found in APK.";
         return false;
     }
 
@@ -842,6 +842,30 @@ bool IsProjectResurrectionSo(const std::filesystem::path& so_path) {
     return false;
 }
 
+namespace {
+
+bool IsArm32ElfFile(const std::filesystem::path& path) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in.is_open()) return false;
+    uint8_t ehdr[20]{};
+    in.read(reinterpret_cast<char*>(ehdr), sizeof(ehdr));
+    if (in.gcount() < 20) return false;
+    if (ehdr[0] != 0x7F || ehdr[1] != 'E' || ehdr[2] != 'L' || ehdr[3] != 'F') return false;
+    const uint16_t e_machine = ReadLe16(ehdr + 18);
+    return ehdr[4] == 1 && e_machine == 40u; // ELFCLASS32 + EM_ARM
+}
+
+std::filesystem::path ResolveProfileWorkBinsDir(const std::filesystem::path& profile_root) {
+    std::error_code ec;
+    const auto p64 = (profile_root / "work_bins" / "lib" / "arm64-v8a").lexically_normal();
+    const auto p32 = (profile_root / "work_bins" / "lib" / "armeabi-v7a").lexically_normal();
+    if (std::filesystem::is_regular_file(p64 / "libRealRacing3.so", ec)) return p64;
+    if (std::filesystem::is_regular_file(p32 / "libRealRacing3.so", ec)) return p32;
+    return p64;
+}
+
+} // namespace
+
 GameDataStatus CheckGameDataStatus(const PcConfig& cfg) {
     GameDataStatus st;
     std::error_code ec;
@@ -850,13 +874,19 @@ GameDataStatus CheckGameDataStatus(const PcConfig& cfg) {
     const auto p_rr3 = bins / "libRealRacing3.so";
     const auto p_cpp = bins / "libc++_shared.so";
     const auto p_fmod = bins / "libfmodex.so";
-    st.has_libs = std::filesystem::is_regular_file(p_rr3, ec) &&
-                  std::filesystem::is_regular_file(p_cpp, ec) &&
-                  std::filesystem::is_regular_file(p_fmod, ec);
+    const bool has_rr3 = std::filesystem::is_regular_file(p_rr3, ec);
+    st.is_arm32 = has_rr3 && IsArm32ElfFile(p_rr3);
+    if (st.is_arm32) {
+        st.has_libs = has_rr3 && std::filesystem::is_regular_file(p_fmod, ec);
+    } else {
+        st.has_libs = has_rr3 &&
+                      std::filesystem::is_regular_file(p_cpp, ec) &&
+                      std::filesystem::is_regular_file(p_fmod, ec);
+    }
     if (st.has_libs) {
         st.rr3_sha256 = ComputeFileSha256Hex(p_rr3);
-        st.hash_matches = (st.rr3_sha256 == kExpectedRr3SoSha256);
-        st.is_patched_14_0_1 = !st.hash_matches && IsCompatibleRr3_14_0_1So(p_rr3);
+        st.hash_matches = !st.is_arm32 && (st.rr3_sha256 == kExpectedRr3SoSha256);
+        st.is_patched_14_0_1 = !st.is_arm32 && !st.hash_matches && IsCompatibleRr3_14_0_1So(p_rr3);
         st.is_project_resurrection = !st.hash_matches && IsProjectResurrectionSo(p_rr3);
     }
 
@@ -885,6 +915,9 @@ GameDataStatus CheckGameDataStatus(const PcConfig& cfg) {
         } else {
             const std::string ver = DetectInstalledGameVersion(cfg);
             build_tag = ver.empty() ? "RR3 custom" : ("RR3 v" + ver);
+        }
+        if (st.is_arm32) {
+            build_tag += " · 32-bit";
         }
         oss << "Ready to play (" << build_tag
             << " · " << DepotGpuFormatToString(st.depot_profile.gpu_format)
@@ -957,20 +990,16 @@ bool ExtractArm64LibsFromApk(const std::filesystem::path& apk_path,
         return false;
     }
 
-    const std::set<std::string> wanted = {
-        "lib/arm64-v8a/libRealRacing3.so",
-        "lib/arm64-v8a/libc++_shared.so",
-        "lib/arm64-v8a/libfmodex.so",
-        "lib/arm64-v8a/libNimble.so",
+    struct ZipEntryRec {
+        std::string name;
+        uint16_t method = 0;
+        uint32_t comp_size = 0;
+        uint32_t uncomp_size = 0;
+        uint32_t local_offset = 0;
     };
-
-    std::filesystem::create_directories(out_arm64_dir, ec);
-    if (ec) {
-        out_status = "Failed creating output directory: " + out_arm64_dir.string();
-        return false;
-    }
-
-    std::set<std::string> extracted;
+    std::vector<ZipEntryRec> all_entries;
+    bool has_arm64_rr3 = false;
+    bool has_arm32_rr3 = false;
     size_t pos = 0;
     for (uint16_t idx = 0; idx < total_entries && pos + 46 <= cd.size(); ++idx) {
         if (ReadLe32(cd.data() + pos) != 0x02014b50u) break;
@@ -981,55 +1010,87 @@ bool ExtractArm64LibsFromApk(const std::filesystem::path& apk_path,
         const uint16_t extra_len = ReadLe16(cd.data() + pos + 30);
         const uint16_t comment_len = ReadLe16(cd.data() + pos + 32);
         const uint32_t local_offset = ReadLe32(cd.data() + pos + 42);
-
         if (pos + 46 + name_len > cd.size()) break;
         std::string entry_name(reinterpret_cast<const char*>(cd.data() + pos + 46), name_len);
         pos += 46 + name_len + extra_len + comment_len;
 
-        if (!wanted.count(entry_name)) continue;
+        if (entry_name == "lib/arm64-v8a/libRealRacing3.so") has_arm64_rr3 = true;
+        if (entry_name == "lib/armeabi-v7a/libRealRacing3.so") has_arm32_rr3 = true;
+        if (entry_name.rfind("lib/arm64-v8a/", 0) == 0 || entry_name.rfind("lib/armeabi-v7a/", 0) == 0) {
+            all_entries.push_back({std::move(entry_name), method, comp_size, uncomp_size, local_offset});
+        }
+    }
+
+    if (!has_arm64_rr3 && !has_arm32_rr3) {
+        out_status = "This APK doesn't include ARM libraries (arm64-v8a or armeabi-v7a).";
+        return false;
+    }
+
+    const bool use_arm32 = !has_arm64_rr3;
+    const std::string abi_prefix = use_arm32 ? "lib/armeabi-v7a/" : "lib/arm64-v8a/";
+    const std::set<std::string> wanted = {
+        abi_prefix + "libRealRacing3.so",
+        abi_prefix + "libc++_shared.so",
+        abi_prefix + "libfmodex.so",
+        abi_prefix + "libNimble.so",
+    };
+
+    std::filesystem::create_directories(out_arm64_dir, ec);
+    if (ec) {
+        out_status = "Failed creating output directory: " + out_arm64_dir.string();
+        return false;
+    }
+    // Remove stale .so files from a previous extraction into this folder.
+    for (const char* leaf : {"libRealRacing3.so", "libc++_shared.so", "libfmodex.so", "libNimble.so"}) {
+        std::filesystem::remove(out_arm64_dir / leaf, ec);
+    }
+
+    std::set<std::string> extracted;
+    for (const auto& rec : all_entries) {
+        if (!wanted.count(rec.name)) continue;
 
         uint8_t lfh[30]{};
-        in.seekg(local_offset, std::ios::beg);
+        in.seekg(rec.local_offset, std::ios::beg);
         in.read(reinterpret_cast<char*>(lfh), sizeof(lfh));
         if (!in.good() || ReadLe32(lfh) != 0x04034b50u) {
-            out_status = "Corrupt ZIP local file header for " + entry_name;
+            out_status = "Corrupt ZIP local file header for " + rec.name;
             return false;
         }
         const uint16_t lfh_name_len = ReadLe16(lfh + 26);
         const uint16_t lfh_extra_len = ReadLe16(lfh + 28);
-        const int64_t data_offset = static_cast<int64_t>(local_offset) + 30 + lfh_name_len + lfh_extra_len;
-        if (data_offset + comp_size > file_size) {
-            out_status = "Corrupt ZIP payload bounds for " + entry_name;
+        const int64_t data_offset = static_cast<int64_t>(rec.local_offset) + 30 + lfh_name_len + lfh_extra_len;
+        if (data_offset + rec.comp_size > file_size) {
+            out_status = "Corrupt ZIP payload bounds for " + rec.name;
             return false;
         }
 
-        std::vector<uint8_t> raw(comp_size);
+        std::vector<uint8_t> raw(rec.comp_size);
         in.seekg(data_offset, std::ios::beg);
-        in.read(reinterpret_cast<char*>(raw.data()), static_cast<std::streamsize>(comp_size));
+        in.read(reinterpret_cast<char*>(raw.data()), static_cast<std::streamsize>(rec.comp_size));
         if (!in.good()) {
-            out_status = "Failed reading compressed bytes for " + entry_name;
+            out_status = "Failed reading compressed bytes for " + rec.name;
             return false;
         }
 
         std::vector<uint8_t> decoded;
         const uint8_t* write_ptr = nullptr;
         size_t write_len = 0;
-        if (method == 0) {
+        if (rec.method == 0) {
             write_ptr = raw.data();
             write_len = raw.size();
-        } else if (method == 8) {
-            if (!InflateRaw(raw.data(), raw.size(), decoded, uncomp_size)) {
-                out_status = "zlib inflate failed for " + entry_name;
+        } else if (rec.method == 8) {
+            if (!InflateRaw(raw.data(), raw.size(), decoded, rec.uncomp_size)) {
+                out_status = "zlib inflate failed for " + rec.name;
                 return false;
             }
             write_ptr = decoded.data();
             write_len = decoded.size();
         } else {
-            out_status = "Unsupported ZIP compression method (" + std::to_string(method) + ") for " + entry_name;
+            out_status = "Unsupported ZIP compression method (" + std::to_string(rec.method) + ") for " + rec.name;
             return false;
         }
 
-        const auto leaf = std::filesystem::path(entry_name).filename();
+        const auto leaf = std::filesystem::path(rec.name).filename();
         const auto dst = out_arm64_dir / leaf;
         std::ofstream out(dst, std::ios::binary | std::ios::trunc);
         if (!out.is_open()) {
@@ -1044,17 +1105,24 @@ bool ExtractArm64LibsFromApk(const std::filesystem::path& apk_path,
         extracted.insert(leaf.string());
     }
 
-    if (!extracted.count("libRealRacing3.so") ||
-        !extracted.count("libc++_shared.so") ||
-        !extracted.count("libfmodex.so")) {
-        out_status = "This APK doesn't include 64-bit ARM libraries (arm64-v8a). Older 32-bit-only APKs aren't supported.";
+    const bool required_ok = use_arm32
+        ? (extracted.count("libRealRacing3.so") && extracted.count("libfmodex.so"))
+        : (extracted.count("libRealRacing3.so") && extracted.count("libc++_shared.so") && extracted.count("libfmodex.so"));
+    if (!required_ok) {
+        out_status = use_arm32
+            ? "Missing required 32-bit ARM libraries (libRealRacing3.so, libfmodex.so) in APK."
+            : "Missing required 64-bit ARM libraries (libRealRacing3.so, libc++_shared.so, libfmodex.so) in APK.";
         return false;
     }
 
     const auto p_rr3 = out_arm64_dir / "libRealRacing3.so";
     const std::string sha = ComputeFileSha256Hex(p_rr3);
     const bool is_prr = (sha != kExpectedRr3SoSha256) && IsProjectResurrectionSo(p_rr3);
-    if (sha == kExpectedRr3SoSha256) {
+    if (use_arm32) {
+        const ApkManifestInfo mi = DetectApkManifestInfo(apk_path);
+        const std::string ver_lbl = mi.version_name.empty() ? "RR3 32-bit ARMv7" : ("RR3 v" + mi.version_name + ", 32-bit ARMv7");
+        out_status = "Unpacked " + std::to_string(extracted.size()) + " files (" + ver_lbl + ").";
+    } else if (sha == kExpectedRr3SoSha256) {
         out_status = "Unpacked " + std::to_string(extracted.size()) +
                      " files (RR3 v14.0.1).";
     } else if (is_prr) {
@@ -1381,9 +1449,12 @@ bool ExportSaveFile(const std::filesystem::path& userdata_dir,
     }
 
     if (!HasLowerExt(dest_file, ".zip")) {
-        const auto primary_save = src_doc / "character.2.dat";
+        auto primary_save = src_doc / "character.2.dat";
         if (!std::filesystem::is_regular_file(primary_save, ec)) {
-            out_status = "No save file found yet (character.2.dat). Launch the game once first.";
+            primary_save = src_doc / "character.dat";
+        }
+        if (!std::filesystem::is_regular_file(primary_save, ec)) {
+            out_status = "No save file found yet (character.2.dat or character.dat). Launch the game once first.";
             return false;
         }
         std::filesystem::copy_file(primary_save, dest_file,
@@ -1394,7 +1465,8 @@ bool ExportSaveFile(const std::filesystem::path& userdata_dir,
         }
         auto sz = std::filesystem::file_size(dest_file, ec);
         char buf[256]{};
-        std::snprintf(buf, sizeof(buf), "Exported character.2.dat (%.1f KB) to %s",
+        std::snprintf(buf, sizeof(buf), "Exported %s (%.1f KB) to %s",
+                      primary_save.filename().string().c_str(),
                       static_cast<double>(sz) / 1024.0, dest_file.string().c_str());
         out_status = buf;
         return true;
@@ -1906,7 +1978,7 @@ std::vector<VersionProfileInfo> ListVersionProfiles(const std::filesystem::path&
             info.display_name = id;
             info.root_dir = entry.path().lexically_normal();
             info.userdata_dir = (info.root_dir / "userdata").lexically_normal();
-            info.work_bins_dir = (info.root_dir / "work_bins" / "lib" / "arm64-v8a").lexically_normal();
+            info.work_bins_dir = ResolveProfileWorkBinsDir(info.root_dir);
             info.has_libs = std::filesystem::is_regular_file(info.work_bins_dir / "libRealRacing3.so", ec);
             bool has_on = false;
             ReadProfileIniFile(info.root_dir / "profile.ini",
@@ -1921,7 +1993,7 @@ std::vector<VersionProfileInfo> ListVersionProfiles(const std::filesystem::path&
 
     // Include legacy root userdata/work_bins as "Default (legacy)" if present on disk
     const auto leg_ud = (base_dir / "userdata").lexically_normal();
-    const auto leg_wb = (base_dir / "work_bins" / "lib" / "arm64-v8a").lexically_normal();
+    const auto leg_wb = ResolveProfileWorkBinsDir(base_dir);
     if (std::filesystem::exists(leg_ud, ec) || std::filesystem::exists(base_dir / "work_bins", ec)) {
         VersionProfileInfo leg;
         leg.id = "";
@@ -1970,14 +2042,14 @@ bool LoadVersionProfileMeta(const std::filesystem::path& base_dir,
     if (profile_id.empty()) {
         cfg.active_version.clear();
         cfg.userdata_dir = (base_dir / "userdata").lexically_normal().string();
-        cfg.work_bins_dir = (base_dir / "work_bins" / "lib" / "arm64-v8a").lexically_normal().string();
+        cfg.work_bins_dir = ResolveProfileWorkBinsDir(base_dir).string();
         meta_ini = base_dir / "userdata" / "profile.ini";
     } else {
         const std::string safe_id = SanitizeVersionProfileId(profile_id);
         const auto root = (base_dir / "versions" / safe_id).lexically_normal();
         cfg.active_version = safe_id;
         cfg.userdata_dir = (root / "userdata").lexically_normal().string();
-        cfg.work_bins_dir = (root / "work_bins" / "lib" / "arm64-v8a").lexically_normal().string();
+        cfg.work_bins_dir = ResolveProfileWorkBinsDir(root).string();
         meta_ini = root / "profile.ini";
     }
 
@@ -2142,7 +2214,8 @@ bool ExtractApkToVersionProfile(const std::filesystem::path& apk_path,
 
     std::string profile_id = suggested_id;
     if (!prev_active.empty()) {
-        const auto cur_so = base_dir / "versions" / prev_active / "work_bins" / "lib" / "arm64-v8a" / "libRealRacing3.so";
+        const auto cur_bins = ResolveProfileWorkBinsDir(base_dir / "versions" / prev_active);
+        const auto cur_so = cur_bins / "libRealRacing3.so";
         if (!std::filesystem::is_regular_file(cur_so, ec)) {
             profile_id = prev_active;
         } else {
@@ -2155,15 +2228,19 @@ bool ExtractApkToVersionProfile(const std::filesystem::path& apk_path,
         }
     }
 
+    const bool staged_is_arm32 = IsArm32ElfFile(staged_so);
     const auto ver_root = (base_dir / "versions" / profile_id).lexically_normal();
-    const auto dst_arm64 = (ver_root / "work_bins" / "lib" / "arm64-v8a").lexically_normal();
+    const auto dst_abi = (ver_root / "work_bins" / "lib" / (staged_is_arm32 ? "armeabi-v7a" : "arm64-v8a")).lexically_normal();
+    const auto other_abi = (ver_root / "work_bins" / "lib" / (staged_is_arm32 ? "arm64-v8a" : "armeabi-v7a")).lexically_normal();
     const auto dst_ud = (ver_root / "userdata").lexically_normal();
-    std::filesystem::create_directories(dst_arm64, ec);
+    std::filesystem::remove_all(other_abi, ec);
+    std::filesystem::remove_all(dst_abi, ec);
+    std::filesystem::create_directories(dst_abi, ec);
     std::filesystem::create_directories(dst_ud, ec);
 
     for (const auto& entry : std::filesystem::directory_iterator(staging_arm64, ec)) {
         if (ec || !entry.is_regular_file(ec)) continue;
-        std::filesystem::copy_file(entry.path(), dst_arm64 / entry.path().filename(),
+        std::filesystem::copy_file(entry.path(), dst_abi / entry.path().filename(),
                                    std::filesystem::copy_options::overwrite_existing, ec);
         if (ec) {
             std::filesystem::remove_all(staging_root, ec);
@@ -2183,7 +2260,7 @@ bool ExtractApkToVersionProfile(const std::filesystem::path& apk_path,
         } else {
             cfg.active_version = profile_id;
             cfg.userdata_dir = dst_ud.string();
-            cfg.work_bins_dir = dst_arm64.string();
+            cfg.work_bins_dir = dst_abi.string();
             if (is_prr) {
                 cfg.readonly_files_dir.clear();
                 cfg.online_mode = true;
@@ -2197,7 +2274,7 @@ bool ExtractApkToVersionProfile(const std::filesystem::path& apk_path,
     } else {
         cfg.active_version = profile_id;
         cfg.userdata_dir = dst_ud.string();
-        cfg.work_bins_dir = dst_arm64.string();
+        cfg.work_bins_dir = dst_abi.string();
         if (is_prr && cfg.readonly_files_dir.empty()) {
             cfg.online_mode = true;
         }

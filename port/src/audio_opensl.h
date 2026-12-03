@@ -33,7 +33,7 @@ private:
     bool initialized_ = false;
 
     // Guest-readable memory page holding OpenSL IID pointers, vtables, and object instances.
-    uint64_t* mem_ = nullptr;
+    void* mem_ = nullptr;
     uint64_t sl_create_engine_stub_ = 0;
 
     uint64_t iid_engine_sym_ = 0;

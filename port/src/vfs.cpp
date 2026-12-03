@@ -17,7 +17,8 @@ std::string NormalizeSlashes(std::string_view s) {
 } // namespace
 
 void LayeredVfs::Initialize(const std::filesystem::path& readonly_files_dir,
-                            const std::filesystem::path& userdata_dir) {
+                            const std::filesystem::path& userdata_dir,
+                            bool is_arm32) {
     std::error_code ec;
     readonly_files_dir_ = readonly_files_dir.empty()
                               ? std::filesystem::path()
@@ -31,12 +32,27 @@ void LayeredVfs::Initialize(const std::filesystem::path& readonly_files_dir,
     std::filesystem::create_directories(proc_dir_, ec);
 
     // Write synthetic /proc/cpuinfo and /proc/meminfo for engine hardware probing.
+    // On 32-bit ARMv7 builds, NDK cpufeatures (used by FMODEx) parses /proc/cpuinfo
+    // for "CPU architecture: 7" and "vfpv3"/"neon" before registering OpenSL ES output.
     {
         std::ofstream f(proc_dir_ / "cpuinfo", std::ios::binary);
-        f << "Processor\t: AArch64 Processor rev 0 (aarch64)\n"
-          << "processor\t: 0\n"
-          << "Features\t: fp asimd evtstrm aes pmull sha1 sha2 crc32\n"
-          << "Hardware\t: Qualcomm Technologies, Inc SM8550\n";
+        if (is_arm32) {
+            f << "Processor\t: ARMv7 Processor rev 0 (v7l)\n"
+              << "processor\t: 0\n"
+              << "BogoMIPS\t: 38.40\n"
+              << "Features\t: half thumb fastmult vfp edsp neon vfpv3 tls vfpv4 idiva idivt\n"
+              << "CPU implementer\t: 0x41\n"
+              << "CPU architecture: 7\n"
+              << "CPU variant\t: 0x0\n"
+              << "CPU part\t: 0xd05\n"
+              << "CPU revision\t: 0\n"
+              << "Hardware\t: Qualcomm Technologies, Inc SM8550\n";
+        } else {
+            f << "Processor\t: AArch64 Processor rev 0 (aarch64)\n"
+              << "processor\t: 0\n"
+              << "Features\t: fp asimd evtstrm aes pmull sha1 sha2 crc32\n"
+              << "Hardware\t: Qualcomm Technologies, Inc SM8550\n";
+        }
     }
     {
         std::ofstream f(proc_dir_ / "meminfo", std::ios::binary);

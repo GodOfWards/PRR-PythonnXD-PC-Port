@@ -502,6 +502,75 @@ void TestOnlineWinsockLoopbackAndOfflineBlock() {
     std::printf("  [PASS] test_online_winsock_loopback_and_offline_block\n");
 }
 
+void TestArm32ArenaStatAndFileStub() {
+    static_assert(sizeof(BionicStat32) == 104);
+    static_assert(offsetof(BionicStat32, st_mode) == 0x10);
+    static_assert(offsetof(BionicStat32, st_size) == 0x30);
+
+    auto tmp_ud = std::filesystem::temp_directory_path() / "rr3_test_arm32_ud";
+    auto tmp_ro = std::filesystem::temp_directory_path() / "rr3_test_arm32_ro";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_ud, ec);
+    std::filesystem::remove_all(tmp_ro, ec);
+    std::filesystem::create_directories(tmp_ro / "doc", ec);
+    {
+        std::ofstream f(tmp_ro / "doc" / "probe.txt", std::ios::binary);
+        f << "ARMV7_OK_123456";
+    }
+
+    LayeredVfs vfs;
+    vfs.Initialize(tmp_ro, tmp_ud, /*is_arm32=*/true);
+
+    // Synthetic ARMv7 /proc/cpuinfo must advertise CPU architecture: 7 + neon + vfpv3 for FMODEx.
+    {
+        std::ifstream cf(vfs.ResolveRead("/proc/cpuinfo"));
+        std::string content((std::istreambuf_iterator<char>(cf)), std::istreambuf_iterator<char>());
+        CHECK(content.find("CPU architecture: 7") != std::string::npos);
+        CHECK(content.find("neon") != std::string::npos);
+        CHECK(content.find("vfpv3") != std::string::npos);
+    }
+
+    CpuRuntime cpu(GuestArch::Arm32);
+    cpu.EnsureThreadInit();
+    ElfLoader loader(cpu);
+    BionicRuntime bionic(cpu, loader, vfs);
+    bionic.RegisterAll();
+
+    // Low-4GB heap alloc/realloc/free must stay < 4 GB and preserve data.
+    void* p = cpu.AllocGuestMem(64, 16);
+    CHECK(p != nullptr && reinterpret_cast<uintptr_t>(p) < 0x100000000ull);
+    std::memcpy(p, "HELLO32", 8);
+    void* p2 = cpu.ReallocGuestMem(p, 512);
+    CHECK(p2 != nullptr && reinterpret_cast<uintptr_t>(p2) < 0x100000000ull);
+    CHECK(std::strcmp(static_cast<const char*>(p2), "HELLO32") == 0);
+    cpu.FreeGuestMem(p2);
+
+    // ARM32 stat() and fopen() FILE* _file field at offset +14.
+    uint64_t stat_stub = loader.FindHostSymbol("stat");
+    uint64_t fopen_stub = loader.FindHostSymbol("fopen");
+    uint64_t fclose_stub = loader.FindHostSymbol("fclose");
+    CHECK(stat_stub && fopen_stub && fclose_stub);
+
+    uint64_t path_guest = cpu.InternGuestString("/storage/rr3/doc/probe.txt");
+    uint64_t mode_guest = cpu.InternGuestString("rb");
+    auto* st32 = static_cast<BionicStat32*>(cpu.AllocGuestMem(sizeof(BionicStat32), 8));
+    std::memset(st32, 0, sizeof(BionicStat32));
+    int rc = static_cast<int>(cpu.CallGuest(stat_stub, {path_guest, reinterpret_cast<uint64_t>(st32)}));
+    CHECK(rc == 0 && st32->st_size == 15);
+    cpu.FreeGuestMem(st32);
+
+    uint64_t fp = cpu.CallGuest(fopen_stub, {path_guest, mode_guest});
+    CHECK(fp != 0 && fp < 0x100000000ull);
+    int16_t raw_fd = 0;
+    std::memcpy(&raw_fd, reinterpret_cast<const uint8_t*>(fp) + 14, sizeof(raw_fd));
+    CHECK(raw_fd > 2); // Must be real CRT fd (not 0/stdin) for inline NDK fileno()
+    CHECK(static_cast<int>(cpu.CallGuest(fclose_stub, {fp})) == 0);
+
+    std::filesystem::remove_all(tmp_ud, ec);
+    std::filesystem::remove_all(tmp_ro, ec);
+    std::printf("  [PASS] test_arm32_arena_stat_and_file_stub (fd=%d)\n", static_cast<int>(raw_fd));
+}
+
 } // namespace
 
 int main() {
@@ -511,6 +580,7 @@ int main() {
     TestAarch64StringMemStubsAndMergedDir();
     TestVfsGuiTierFallbackAndMkdir();
     TestOnlineWinsockLoopbackAndOfflineBlock();
+    TestArm32ArenaStatAndFileStub();
     TestRr3InitArrays();
     std::printf("test_bionic_vfs ALL PASSED\n");
     return 0;

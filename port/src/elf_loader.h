@@ -24,6 +24,7 @@ struct LoadedModule {
     std::string name;
     std::filesystem::path path;
     std::string sha256_hex;
+    bool is_elf32 = false;
     uint8_t* base = nullptr;
     uint64_t min_vaddr = 0;
     uint64_t map_size = 0;
@@ -33,6 +34,8 @@ struct LoadedModule {
     uint64_t phdr_guest_addr = 0;
     uint16_t phnum = 0;
     uint16_t phentsize = 0;
+    uint64_t exidx_guest_addr = 0;
+    uint64_t exidx_size = 0;
     uint64_t init_func = 0;
     std::vector<uint64_t> init_array;
     std::vector<std::string> needed;
@@ -51,6 +54,7 @@ struct LoadedModule {
         uint32_t type = 0;
         uint32_t sym_idx = 0;
         int64_t addend = 0;
+        bool has_explicit_addend = true;
     };
     std::vector<RawSym> dynsyms;
     std::vector<RawRela> rela_dyn;
@@ -63,19 +67,22 @@ public:
     explicit ElfLoader(CpuRuntime& cpu);
     ~ElfLoader();
 
+    // Detects whether an ELF shared library is ARM32 (armeabi-v7a) or ARM64 (arm64-v8a).
+    static bool DetectElfArch(const std::filesystem::path& path, GuestArch& out_arch);
+
     // Register a host-implemented function symbol (creates an SVC trampoline stub).
     uint64_t RegisterHostFunction(const std::string& name, SvcHandlerFn handler);
 
-    // Register a pure AArch64 guest-executable code address directly under a symbol name (zero SVC overhead).
+    // Register a guest-executable code address directly under a symbol name (zero SVC overhead).
     void RegisterHostAddress(const std::string& name, uint64_t guest_addr);
 
     // Register a host-provided data object address (e.g. __sF, stderr, stdout, _ctype_).
     void RegisterHostData(const std::string& name, void* host_ptr);
 
-    // Maps an AArch64 ELF64 shared library into flat guest memory without running constructors.
+    // Maps an AArch64 ELF64 or ARMv7 ELF32 shared library into guest memory without running constructors.
     LoadedModule* LoadModule(const std::filesystem::path& path);
 
-    // Resolves all RELATIVE / ABS64 / GLOB_DAT / JUMP_SLOT relocations across loaded modules.
+    // Resolves all relocations across loaded modules.
     // Returns number of unresolved symbols (each gets a diagnostic trap stub).
     size_t ApplyRelocations(std::vector<std::string>* out_unresolved = nullptr);
 

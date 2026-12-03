@@ -67,6 +67,7 @@ bool ClearPortRuntimeFolders(const std::filesystem::path& userdata_dir,
 
 struct GameDataStatus {
     bool has_libs = false;
+    bool is_arm32 = false;
     bool hash_matches = false;
     bool is_patched_14_0_1 = false;
     bool is_project_resurrection = false;
@@ -156,11 +157,11 @@ bool ExtractApkToVersionProfile(const std::filesystem::path& apk_path,
 // Computes lowercase hex SHA-256 of a file using Windows BCrypt. Returns empty string on error.
 std::string ComputeFileSha256Hex(const std::filesystem::path& path);
 
-// Checks whether extracted ARM64 libraries (with SHA-256) and stock Android .depot assets are ready.
+// Checks whether extracted ARM64 or ARMv7 libraries and stock Android .depot assets are ready.
 GameDataStatus CheckGameDataStatus(const PcConfig& cfg);
 
-// Extracts lib/arm64-v8a/{libRealRacing3.so, libc++_shared.so, libfmodex.so, [libNimble.so]}
-// from a user-provided stock RR3 14.0.1 APK into out_arm64_dir and verifies libRealRacing3.so SHA-256.
+// Extracts lib/arm64-v8a/* (preferred) or lib/armeabi-v7a/* shared libraries
+// from a user-provided RR3 APK into out_dir.
 bool ExtractArm64LibsFromApk(const std::filesystem::path& apk_path,
                              const std::filesystem::path& out_arm64_dir,
                              std::string& out_status);

@@ -13,7 +13,8 @@ public:
     static constexpr const char* kAndroidCacheRoot = "/storage/rr3_cache";
 
     void Initialize(const std::filesystem::path& readonly_files_dir,
-                    const std::filesystem::path& userdata_dir);
+                    const std::filesystem::path& userdata_dir,
+                    bool is_arm32 = false);
 
     // Maps an Android/POSIX path to a host path for reading (checks userdata overlay first,
     // then readonly_files_dir). Non-virtual paths (e.g. /proc/cpuinfo) return synthetic paths.

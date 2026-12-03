@@ -48,84 +48,94 @@ OpenSlBridge::~OpenSlBridge() {
 bool OpenSlBridge::Init() {
     if (initialized_) return true;
 
-    mem_ = static_cast<uint64_t*>(VirtualAlloc(nullptr, 8192, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    mem_ = cpu_.AllocVirtual(8192);
     if (!mem_) return false;
+    std::memset(mem_, 0, 8192);
 
-    // Layout inside mem_ (each slot = 8 bytes):
-    // [0..9]:   IID structs (unique dummy target addresses)
-    // [10..14]: SLInterfaceID pointer variables (what dlsym("SL_IID_*") returns!)
-    // [16..31]: SLObjectItf_ vtable (16 slots)
-    // [32..47]: SLEngineItf_ vtable (16 slots)
-    // [48..63]: SLPlayItf_ vtable (16 slots)
-    // [64..79]: SLAndroidSimpleBufferQueueItf_ vtable (16 slots)
-    // [80..95]: SLAndroidConfigurationItf_ vtable (16 slots)
+    const bool a32 = cpu_.IsArm32();
+    const size_t ptr_sz = a32 ? 4u : 8u;
+    auto* base = static_cast<uint8_t*>(mem_);
+    auto slot_addr = [&](size_t idx) -> uint64_t {
+        return reinterpret_cast<uint64_t>(base + idx * ptr_sz);
+    };
+    auto write_slot = [&](size_t idx, uint64_t val) {
+        cpu_.WriteGuestPtr(slot_addr(idx), val);
+    };
+
+    // Layout inside mem_ (each slot = ptr_sz bytes; 4B in Arm32, 8B in Arm64):
+    // [0..9]:     IID structs (unique dummy target addresses)
+    // [10..14]:   SLInterfaceID pointer variables (what dlsym("SL_IID_*") returns)
+    // [16..31]:   SLObjectItf_ vtable (16 slots)
+    // [32..47]:   SLEngineItf_ vtable (16 slots)
+    // [48..63]:   SLPlayItf_ vtable (16 slots)
+    // [64..79]:   SLAndroidSimpleBufferQueueItf_ vtable (16 slots)
+    // [80..95]:   SLAndroidConfigurationItf_ vtable (16 slots)
     // [100..115]: Object / Interface double-indirected pointers
-    iid_engine_val_ = reinterpret_cast<uint64_t>(&mem_[0]);
-    iid_play_val_   = reinterpret_cast<uint64_t>(&mem_[2]);
-    iid_bufq_val_   = reinterpret_cast<uint64_t>(&mem_[4]);
-    iid_cfg_val_    = reinterpret_cast<uint64_t>(&mem_[6]);
-    iid_record_val_ = reinterpret_cast<uint64_t>(&mem_[8]);
+    iid_engine_val_ = slot_addr(0);
+    iid_play_val_   = slot_addr(2);
+    iid_bufq_val_   = slot_addr(4);
+    iid_cfg_val_    = slot_addr(6);
+    iid_record_val_ = slot_addr(8);
 
-    mem_[10] = iid_engine_val_; iid_engine_sym_ = reinterpret_cast<uint64_t>(&mem_[10]);
-    mem_[11] = iid_play_val_;   iid_play_sym_   = reinterpret_cast<uint64_t>(&mem_[11]);
-    mem_[12] = iid_bufq_val_;   iid_bufq_sym_   = reinterpret_cast<uint64_t>(&mem_[12]);
-    mem_[13] = iid_cfg_val_;    iid_cfg_sym_    = reinterpret_cast<uint64_t>(&mem_[13]);
-    mem_[14] = iid_record_val_; iid_record_sym_ = reinterpret_cast<uint64_t>(&mem_[14]);
+    write_slot(10, iid_engine_val_); iid_engine_sym_ = slot_addr(10);
+    write_slot(11, iid_play_val_);   iid_play_sym_   = slot_addr(11);
+    write_slot(12, iid_bufq_val_);   iid_bufq_sym_   = slot_addr(12);
+    write_slot(13, iid_cfg_val_);    iid_cfg_sym_    = slot_addr(13);
+    write_slot(14, iid_record_val_); iid_record_sym_ = slot_addr(14);
 
-    uint64_t* obj_vt  = &mem_[16];
-    uint64_t* eng_vt  = &mem_[32];
-    uint64_t* play_vt = &mem_[48];
-    uint64_t* bufq_vt = &mem_[64];
-    uint64_t* cfg_vt  = &mem_[80];
+    constexpr size_t kObjVt  = 16;
+    constexpr size_t kEngVt  = 32;
+    constexpr size_t kPlayVt = 48;
+    constexpr size_t kBufqVt = 64;
+    constexpr size_t kCfgVt  = 80;
 
     uint64_t ok_stub = cpu_.AllocateSvcStub("OpenSL::noop_ok", [](CpuContext& c) {
         c.SetW(0, kSlResultSuccess);
     });
-    for (int i = 0; i < 16; ++i) {
-        obj_vt[i] = ok_stub;
-        eng_vt[i] = ok_stub;
-        play_vt[i] = ok_stub;
-        bufq_vt[i] = ok_stub;
-        cfg_vt[i] = ok_stub;
+    for (size_t i = 0; i < 16; ++i) {
+        write_slot(kObjVt + i, ok_stub);
+        write_slot(kEngVt + i, ok_stub);
+        write_slot(kPlayVt + i, ok_stub);
+        write_slot(kBufqVt + i, ok_stub);
+        write_slot(kCfgVt + i, ok_stub);
     }
 
     // Object / Interface pointers (OpenSL ES interfaces are const struct XItf_ * const *)
-    mem_[100] = reinterpret_cast<uint64_t>(obj_vt);  engine_obj_ptr_ = reinterpret_cast<uint64_t>(&mem_[100]);
-    mem_[101] = reinterpret_cast<uint64_t>(obj_vt);  mix_obj_ptr_    = reinterpret_cast<uint64_t>(&mem_[101]);
-    mem_[102] = reinterpret_cast<uint64_t>(obj_vt);  player_obj_ptr_ = reinterpret_cast<uint64_t>(&mem_[102]);
-    mem_[103] = reinterpret_cast<uint64_t>(eng_vt);  engine_itf_ptr_ = reinterpret_cast<uint64_t>(&mem_[103]);
-    mem_[104] = reinterpret_cast<uint64_t>(play_vt); play_itf_ptr_   = reinterpret_cast<uint64_t>(&mem_[104]);
-    mem_[105] = reinterpret_cast<uint64_t>(bufq_vt); bufq_itf_ptr_   = reinterpret_cast<uint64_t>(&mem_[105]);
-    mem_[106] = reinterpret_cast<uint64_t>(cfg_vt);  cfg_itf_ptr_    = reinterpret_cast<uint64_t>(&mem_[106]);
+    write_slot(100, slot_addr(kObjVt));  engine_obj_ptr_ = slot_addr(100);
+    write_slot(101, slot_addr(kObjVt));  mix_obj_ptr_    = slot_addr(101);
+    write_slot(102, slot_addr(kObjVt));  player_obj_ptr_ = slot_addr(102);
+    write_slot(103, slot_addr(kEngVt));  engine_itf_ptr_ = slot_addr(103);
+    write_slot(104, slot_addr(kPlayVt)); play_itf_ptr_   = slot_addr(104);
+    write_slot(105, slot_addr(kBufqVt)); bufq_itf_ptr_   = slot_addr(105);
+    write_slot(106, slot_addr(kCfgVt));  cfg_itf_ptr_    = slot_addr(106);
 
     // ---- slCreateEngine ----
     sl_create_engine_stub_ = cpu_.AllocateSvcStub("OpenSL::slCreateEngine", [this](CpuContext& c) {
-        auto* pEngine = reinterpret_cast<uint64_t*>(static_cast<uintptr_t>(c.GetX(0)));
-        if (pEngine) *pEngine = engine_obj_ptr_;
+        c.WritePtr(c.GetX(0), engine_obj_ptr_);
         std::fprintf(stdout, "[AUDIO] OpenSL slCreateEngine() -> OK\n");
         c.SetW(0, kSlResultSuccess);
     });
 
     // ---- SLObjectItf_ ----
-    obj_vt[0] = ok_stub; // Realize
-    obj_vt[1] = ok_stub; // Resume
-    obj_vt[2] = cpu_.AllocateSvcStub("SLObject::GetState", [](CpuContext& c) {
+    write_slot(kObjVt + 0, ok_stub); // Realize
+    write_slot(kObjVt + 1, ok_stub); // Resume
+    write_slot(kObjVt + 2, cpu_.AllocateSvcStub("SLObject::GetState", [](CpuContext& c) {
         auto* pState = reinterpret_cast<uint32_t*>(static_cast<uintptr_t>(c.GetX(1)));
         if (pState) *pState = kSlObjectStateRealized;
         c.SetW(0, kSlResultSuccess);
-    });
-    obj_vt[3] = cpu_.AllocateSvcStub("SLObject::GetInterface", [this](CpuContext& c) {
+    }));
+    write_slot(kObjVt + 3, cpu_.AllocateSvcStub("SLObject::GetInterface", [this](CpuContext& c) {
         uint64_t iid = c.GetX(1);
-        auto* out_itf = reinterpret_cast<uint64_t*>(static_cast<uintptr_t>(c.GetX(2)));
+        uint64_t out_itf = c.GetX(2);
         uint64_t res_ptr = 0;
         if (iid == iid_engine_val_) res_ptr = engine_itf_ptr_;
         else if (iid == iid_play_val_) res_ptr = play_itf_ptr_;
         else if (iid == iid_bufq_val_) res_ptr = bufq_itf_ptr_;
         else if (iid == iid_cfg_val_) res_ptr = cfg_itf_ptr_;
-        if (out_itf) *out_itf = res_ptr;
+        c.WritePtr(out_itf, res_ptr);
         c.SetW(0, res_ptr ? kSlResultSuccess : kSlResultFeatureUnsupported);
-    });
-    obj_vt[9] = cpu_.AllocateSvcStub("SLObject::Destroy", [this](CpuContext& c) {
+    }));
+    write_slot(kObjVt + 6, cpu_.AllocateSvcStub("SLObject::Destroy", [this](CpuContext& c) {
         uint64_t self = c.GetX(0);
         if (self == player_obj_ptr_) {
             std::lock_guard<std::mutex> lk(audio_mtx_);
@@ -134,32 +144,34 @@ bool OpenSlBridge::Init() {
             if (sdl_dev_) SDL_PauseAudioDevice(sdl_dev_, 1);
         }
         c.SetW(0, kSlResultSuccess);
-    });
+    }));
 
     // ---- SLEngineItf_ ----
-    eng_vt[2] = cpu_.AllocateSvcStub("SLEngine::CreateAudioPlayer", [this](CpuContext& c) {
-        auto* pPlayer = reinterpret_cast<uint64_t*>(static_cast<uintptr_t>(c.GetX(1)));
-        auto* pSrc = reinterpret_cast<const SlDataSourceGuest*>(static_cast<uintptr_t>(c.GetX(2)));
+    write_slot(kEngVt + 2, cpu_.AllocateSvcStub("SLEngine::CreateAudioPlayer", [this](CpuContext& c) {
+        uint64_t pPlayer = c.GetX(1);
+        uint64_t pSrc = c.GetX(2);
         int rate = 24000;
         int ch = 2;
-        if (pSrc && pSrc->pFormat) {
-            auto* fmt = reinterpret_cast<const SlDataFormatPcmGuest*>(static_cast<uintptr_t>(pSrc->pFormat));
-            if (fmt->samplesPerSec >= 8000000) rate = static_cast<int>(fmt->samplesPerSec / 1000);
-            else if (fmt->samplesPerSec >= 8000) rate = static_cast<int>(fmt->samplesPerSec);
-            if (fmt->numChannels >= 1 && fmt->numChannels <= 8) ch = static_cast<int>(fmt->numChannels);
+        if (pSrc) {
+            uint64_t pFormat = c.ReadPtr(pSrc + c.PtrSize());
+            if (pFormat) {
+                auto* fmt = reinterpret_cast<const SlDataFormatPcmGuest*>(static_cast<uintptr_t>(pFormat));
+                if (fmt->samplesPerSec >= 8000000) rate = static_cast<int>(fmt->samplesPerSec / 1000);
+                else if (fmt->samplesPerSec >= 8000) rate = static_cast<int>(fmt->samplesPerSec);
+                if (fmt->numChannels >= 1 && fmt->numChannels <= 8) ch = static_cast<int>(fmt->numChannels);
+            }
         }
         OpenSdlAudio(rate, ch);
-        if (pPlayer) *pPlayer = player_obj_ptr_;
+        c.WritePtr(pPlayer, player_obj_ptr_);
         c.SetW(0, kSlResultSuccess);
-    });
-    eng_vt[7] = cpu_.AllocateSvcStub("SLEngine::CreateOutputMix", [this](CpuContext& c) {
-        auto* pMix = reinterpret_cast<uint64_t*>(static_cast<uintptr_t>(c.GetX(1)));
-        if (pMix) *pMix = mix_obj_ptr_;
+    }));
+    write_slot(kEngVt + 7, cpu_.AllocateSvcStub("SLEngine::CreateOutputMix", [this](CpuContext& c) {
+        c.WritePtr(c.GetX(1), mix_obj_ptr_);
         c.SetW(0, kSlResultSuccess);
-    });
+    }));
 
     // ---- SLPlayItf_ ----
-    play_vt[0] = cpu_.AllocateSvcStub("SLPlay::SetPlayState", [this](CpuContext& c) {
+    write_slot(kPlayVt + 0, cpu_.AllocateSvcStub("SLPlay::SetPlayState", [this](CpuContext& c) {
         uint32_t st = c.GetW(1);
         {
             std::lock_guard<std::mutex> lk(audio_mtx_);
@@ -169,16 +181,16 @@ bool OpenSlBridge::Init() {
             }
         }
         c.SetW(0, kSlResultSuccess);
-    });
-    play_vt[1] = cpu_.AllocateSvcStub("SLPlay::GetPlayState", [this](CpuContext& c) {
+    }));
+    write_slot(kPlayVt + 1, cpu_.AllocateSvcStub("SLPlay::GetPlayState", [this](CpuContext& c) {
         auto* pState = reinterpret_cast<uint32_t*>(static_cast<uintptr_t>(c.GetX(1)));
         std::lock_guard<std::mutex> lk(audio_mtx_);
         if (pState) *pState = play_state_;
         c.SetW(0, kSlResultSuccess);
-    });
+    }));
 
     // ---- SLAndroidSimpleBufferQueueItf_ ----
-    bufq_vt[0] = cpu_.AllocateSvcStub("SLBufQ::Enqueue", [this](CpuContext& c) {
+    write_slot(kBufqVt + 0, cpu_.AllocateSvcStub("SLBufQ::Enqueue", [this](CpuContext& c) {
         const void* buf = reinterpret_cast<const void*>(static_cast<uintptr_t>(c.GetX(1)));
         uint32_t sz = c.GetW(2);
         if (buf && sz > 0) {
@@ -193,14 +205,14 @@ bool OpenSlBridge::Init() {
             frames_played_.fetch_add(sz / frame_bytes, std::memory_order_relaxed);
         }
         c.SetW(0, kSlResultSuccess);
-    });
-    bufq_vt[1] = cpu_.AllocateSvcStub("SLBufQ::Clear", [this](CpuContext& c) {
+    }));
+    write_slot(kBufqVt + 1, cpu_.AllocateSvcStub("SLBufQ::Clear", [this](CpuContext& c) {
         std::lock_guard<std::mutex> lk(audio_mtx_);
         if (sdl_dev_) SDL_ClearQueuedAudio(sdl_dev_);
         queued_count_ = 0;
         c.SetW(0, kSlResultSuccess);
-    });
-    bufq_vt[2] = cpu_.AllocateSvcStub("SLBufQ::GetState", [this](CpuContext& c) {
+    }));
+    write_slot(kBufqVt + 2, cpu_.AllocateSvcStub("SLBufQ::GetState", [this](CpuContext& c) {
         auto* st = reinterpret_cast<SlBufferQueueStateGuest*>(static_cast<uintptr_t>(c.GetX(1)));
         if (st) {
             std::lock_guard<std::mutex> lk(audio_mtx_);
@@ -208,13 +220,13 @@ bool OpenSlBridge::Init() {
             st->index = completed_index_;
         }
         c.SetW(0, kSlResultSuccess);
-    });
-    bufq_vt[3] = cpu_.AllocateSvcStub("SLBufQ::RegisterCallback", [this](CpuContext& c) {
+    }));
+    write_slot(kBufqVt + 3, cpu_.AllocateSvcStub("SLBufQ::RegisterCallback", [this](CpuContext& c) {
         std::lock_guard<std::mutex> lk(audio_mtx_);
         guest_cb_fn_ = c.GetX(1);
         guest_cb_ctx_ = c.GetX(2);
         c.SetW(0, kSlResultSuccess);
-    });
+    }));
 
     stop_thread_.store(false);
     pump_thread_ = std::thread([this]() { PumpThreadMain(); });
@@ -302,7 +314,7 @@ void OpenSlBridge::Shutdown() {
         CloseSdlAudio();
     }
     if (mem_) {
-        VirtualFree(mem_, 0, MEM_RELEASE);
+        cpu_.FreeVirtual(mem_);
         mem_ = nullptr;
     }
     initialized_ = false;

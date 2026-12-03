@@ -663,7 +663,11 @@ void FiremintRuntime::RegisterClasses() {
                 uint64_t fn = loader_.FindExport("Java_com_firemint_realracing_MainActivity_alertMessageExecuteCallback");
                 if (fn) {
                     PostGlCallback([this, fn, cb0]() {
-                        cpu_.CallGuest(fn, {jvm_.GetJniEnvGuestPtr(), main_activity_handle_, static_cast<uint64_t>(cb0)});
+                        cpu_.CallGuestTyped(fn, {
+                            GuestCallArg::Ptr(jvm_.GetJniEnvGuestPtr()),
+                            GuestCallArg::Ptr(main_activity_handle_),
+                            GuestCallArg::U64(static_cast<uint64_t>(cb0))
+                        });
                     });
                 }
             }
@@ -792,7 +796,9 @@ void FiremintRuntime::RegisterClasses() {
         d.static_methods["getScreenSize"] = [](FakeJvm&, uint64_t, const auto&) { return JniVal::Int(3); };
         d.static_methods["getScreenSizeName"] = [](FakeJvm& j, uint64_t, const auto&) { return JniVal::Obj(j.NewStringUtf("large")); };
         d.static_methods["getScreenRotation"] = [](FakeJvm&, uint64_t, const auto&) { return JniVal::Int(0); };
-        d.static_methods["getSupportedAbis"] = [](FakeJvm& j, uint64_t, const auto&) { return JniVal::Obj(j.NewStringUtf("arm64-v8a")); };
+        d.static_methods["getSupportedAbis"] = [this](FakeJvm& j, uint64_t, const auto&) {
+            return JniVal::Obj(j.NewStringUtf(cpu_.IsArm32() ? "armeabi-v7a,armeabi" : "arm64-v8a,armeabi-v7a,armeabi"));
+        };
         const std::string app_version = DetectInstalledGameVersion(cfg_);
         d.static_methods["getPackageName"] = [](FakeJvm& j, uint64_t, const auto&) { return JniVal::Obj(j.NewStringUtf("com.ea.games.r3_row")); };
         d.static_methods["getAppName"] = [](FakeJvm& j, uint64_t, const auto&) { return JniVal::Obj(j.NewStringUtf("Real Racing 3 PC Port")); };
@@ -806,7 +812,10 @@ void FiremintRuntime::RegisterClasses() {
         };
         d.static_methods["getExternalStorageState"] = [](FakeJvm&, uint64_t, const auto&) { return JniVal::Int(2); };
         d.static_methods["getExternalStorageDir"] = [](FakeJvm& j, uint64_t, const auto&) { return JniVal::Obj(j.NewStringUtf("/storage/rr3")); };
+        d.static_methods["getInternalStorageDir"] = [](FakeJvm& j, uint64_t, const auto&) { return JniVal::Obj(j.NewStringUtf("/storage/rr3")); };
         d.static_methods["getLegacyExternalStorageDirPath"] = d.static_methods["getExternalStorageDir"];
+        d.static_methods["saveImage"] = [](FakeJvm&, uint64_t, const auto&) { return JniVal::Bool(true); };
+        d.static_methods["testFunc"] = [](FakeJvm&, uint64_t, const auto& a) { return a.empty() ? JniVal::Int(0) : a[0]; };
         d.static_methods["ShouldUseLegacyExternalFilesDir"] = [](FakeJvm& j, uint64_t, const auto&) {
             uint64_t b = j.NewObjectInstance("java/lang/Boolean");
             j.SetInstanceField(b, "value", JniVal::Bool(false));
@@ -879,7 +888,11 @@ void FiremintRuntime::RegisterClasses() {
                 uint64_t fn = loader_.FindExport("Java_com_firemint_realracing_MainActivity_alertMessageExecuteCallback");
                 if (fn) {
                     PostGlCallback([this, fn, cb0]() {
-                        cpu_.CallGuest(fn, {jvm_.GetJniEnvGuestPtr(), main_activity_handle_, static_cast<uint64_t>(cb0)});
+                        cpu_.CallGuestTyped(fn, {
+                            GuestCallArg::Ptr(jvm_.GetJniEnvGuestPtr()),
+                            GuestCallArg::Ptr(main_activity_handle_),
+                            GuestCallArg::U64(static_cast<uint64_t>(cb0))
+                        });
                     });
                 }
             }
@@ -1426,8 +1439,7 @@ void FiremintRuntime::RegisterClasses() {
             auto buf_obj = j.GetJniObject(a[0].AsObj());
             int w = a[1].AsInt(), h = a[2].AsInt(), pixel_sz = a[3].AsInt(), stride = a[4].AsInt();
             if (!buf_obj || w <= 0 || h <= 0) return JniVal::Obj(0);
-            const auto* src = static_cast<const uint8_t*>(
-                buf_obj->external_direct_ptr ? buf_obj->external_direct_ptr : buf_obj->bytes.data());
+            const auto* src = static_cast<const uint8_t*>(buf_obj->DirectDataPtr());
             if (!src) return JniVal::Obj(0);
             if (stride <= 0) stride = w * std::max(3, pixel_sz);
 
@@ -1477,6 +1489,8 @@ void FiremintRuntime::RegisterClasses() {
         d.name = "com/firemint/realracing/AudioStreamManager";
         d.static_methods["staticIsUserMusicPlaying"] = [](FakeJvm&, uint64_t, const auto&) { return JniVal::Bool(false); };
         d.static_methods["staticRequestMusicFocus"] = [](FakeJvm&, uint64_t, const auto&) { return JniVal::Void(); };
+        d.static_methods["staticOnPause"] = [](FakeJvm&, uint64_t, const auto&) { return JniVal::Void(); };
+        d.static_methods["staticOnResume"] = [](FakeJvm&, uint64_t, const auto&) { return JniVal::Void(); };
         d.methods["isUserMusicPlaying"] = [](FakeJvm&, uint64_t, const auto&) { return JniVal::Bool(false); };
         d.methods["requestAudioFocus"] = [](FakeJvm&, uint64_t, const auto&) { return JniVal::Bool(true); };
         d.methods["abandonAudioFocus"] = [](FakeJvm&, uint64_t, const auto&) { return JniVal::Void(); };
@@ -1506,7 +1520,11 @@ void FiremintRuntime::RegisterClasses() {
             if (fn && that) {
                 j.PinHandle(self);
                 PostGlCallback([this, fn, self, that]() {
-                    cpu_.CallGuest(fn, {jvm_.GetJniEnvGuestPtr(), self, static_cast<uint64_t>(that)});
+                    cpu_.CallGuestTyped(fn, {
+                        GuestCallArg::Ptr(jvm_.GetJniEnvGuestPtr()),
+                        GuestCallArg::Ptr(self),
+                        GuestCallArg::U64(static_cast<uint64_t>(that))
+                    });
                 });
             }
             return JniVal::Void();
@@ -1585,7 +1603,12 @@ void FiremintRuntime::FilterAndDispatchTextUpdate() {
             uint64_t fn = loader_.FindExport("Java_com_firemint_realracing_MainActivity_onKeyboardInputUpdate");
             if (fn && kb_ptr_) {
                 uint64_t jstr = jvm_.NewStringUtf(kb_text_);
-                cpu_.CallGuest(fn, {jvm_.GetJniEnvGuestPtr(), main_activity_handle_, jstr, static_cast<uint64_t>(kb_ptr_)});
+                cpu_.CallGuestTyped(fn, {
+                    GuestCallArg::Ptr(jvm_.GetJniEnvGuestPtr()),
+                    GuestCallArg::Ptr(main_activity_handle_),
+                    GuestCallArg::Ptr(jstr),
+                    GuestCallArg::U64(static_cast<uint64_t>(kb_ptr_))
+                });
             }
         }
         return;
@@ -1594,7 +1617,12 @@ void FiremintRuntime::FilterAndDispatchTextUpdate() {
         uint64_t fn = loader_.FindExport("Java_com_firemint_realracing_TextField_onTextInputChanged");
         if (fn) {
             uint64_t jstr = jvm_.NewStringUtf(tf_text_);
-            uint64_t ret = cpu_.CallGuest(fn, {jvm_.GetJniEnvGuestPtr(), tf_handle_, jstr, static_cast<uint64_t>(tf_ptr_)});
+            uint64_t ret = cpu_.CallGuestTyped(fn, {
+                GuestCallArg::Ptr(jvm_.GetJniEnvGuestPtr()),
+                GuestCallArg::Ptr(tf_handle_),
+                GuestCallArg::Ptr(jstr),
+                GuestCallArg::U64(static_cast<uint64_t>(tf_ptr_))
+            });
             if (ret) tf_text_ = jvm_.GetStringUtf(ret);
         }
     }
@@ -1610,7 +1638,12 @@ void FiremintRuntime::FinishTextInput(bool /*cancelled*/) {
         uint64_t fn = loader_.FindExport(sym);
         if (fn && kb_ptr_) {
             uint64_t jstr = jvm_.NewStringUtf(kb_text_);
-            cpu_.CallGuest(fn, {jvm_.GetJniEnvGuestPtr(), main_activity_handle_, jstr, static_cast<uint64_t>(kb_ptr_)});
+            cpu_.CallGuestTyped(fn, {
+                GuestCallArg::Ptr(jvm_.GetJniEnvGuestPtr()),
+                GuestCallArg::Ptr(main_activity_handle_),
+                GuestCallArg::Ptr(jstr),
+                GuestCallArg::U64(static_cast<uint64_t>(kb_ptr_))
+            });
         }
         return;
     }

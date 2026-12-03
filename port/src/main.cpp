@@ -602,8 +602,18 @@ int main(int argc, char** argv) {
         renderer_override = DepotGpuDefaultRenderer(depot_profile.gpu_format);
     }
 
+    const std::filesystem::path bin_dir(cfg.work_bins_dir);
+    GuestArch guest_arch = GuestArch::Arm64;
+    if (!ElfLoader::DetectElfArch(bin_dir / "libRealRacing3.so", guest_arch)) {
+        std::fprintf(stderr, "[RR3] Failed to detect ELF architecture of %s\n",
+                     (bin_dir / "libRealRacing3.so").string().c_str());
+        SDL_DestroyWindow(win);
+        SDL_Quit();
+        return 1;
+    }
+
     LayeredVfs vfs;
-    vfs.Initialize(cfg.readonly_files_dir, cfg.userdata_dir);
+    vfs.Initialize(cfg.readonly_files_dir, cfg.userdata_dir, guest_arch == GuestArch::Arm32);
     vfs.SetQualityPreset(cfg.quality_preset);
     if (depot_profile.gui_tier != DepotGuiTier::Auto) {
         vfs.SetPreferredGuiTier(DepotGuiTierToDirName(depot_profile.gui_tier));
@@ -612,7 +622,7 @@ int main(int argc, char** argv) {
         vfs.SetApkPath(cfg.apk_path);
     }
 
-    CpuRuntime cpu;
+    CpuRuntime cpu(guest_arch);
     ElfLoader loader(cpu);
     BionicRuntime bionic(cpu, loader, vfs);
     bionic.SetOnlineMode(cfg.online_mode);
@@ -648,8 +658,14 @@ int main(int argc, char** argv) {
     input.SetBindings(BuildKeyBindings(cfg));
     firemint.SetControllerConnectedQuery([&input]() { return input.HasAnyControllerAnnounced(); });
 
-    const std::filesystem::path bin_dir(cfg.work_bins_dir);
-    LoadedModule* mod_cpp = loader.LoadModule(bin_dir / "libc++_shared.so");
+    LoadedModule* mod_cpp = nullptr;
+    {
+        std::error_code ec;
+        const auto cpp_path = bin_dir / "libc++_shared.so";
+        if (std::filesystem::is_regular_file(cpp_path, ec)) {
+            mod_cpp = loader.LoadModule(cpp_path);
+        }
+    }
     LoadedModule* mod_fmod = loader.LoadModule(bin_dir / "libfmodex.so");
     {
         std::error_code ec;
@@ -659,16 +675,18 @@ int main(int argc, char** argv) {
         }
     }
     LoadedModule* mod_rr3 = loader.LoadModule(bin_dir / "libRealRacing3.so");
-    if (!mod_cpp || !mod_fmod || !mod_rr3) {
-        std::fprintf(stderr, "[RR3] Failed to load guest ARM64 libraries from %s\n", cfg.work_bins_dir.c_str());
+    const bool libs_ok = cpu.IsArm32() ? (mod_fmod && mod_rr3) : (mod_cpp && mod_fmod && mod_rr3);
+    if (!libs_ok) {
+        std::fprintf(stderr, "[RR3] Failed to load guest %s libraries from %s\n",
+                     cpu.IsArm32() ? "ARMv7" : "ARM64", cfg.work_bins_dir.c_str());
         return 1;
     }
     g_rr3_bias = mod_rr3->load_bias;
 
     const bool exact_stock_14_0_1 =
-        (mod_rr3->sha256_hex == kExpectedRr3SoSha256);
+        !cpu.IsArm32() && (mod_rr3->sha256_hex == kExpectedRr3SoSha256);
     const bool patched_14_0_1 =
-        !exact_stock_14_0_1 && IsCompatibleRr3_14_0_1So(bin_dir / "libRealRacing3.so");
+        !cpu.IsArm32() && !exact_stock_14_0_1 && IsCompatibleRr3_14_0_1So(bin_dir / "libRealRacing3.so");
     const bool known_rr3_14_0_1 = exact_stock_14_0_1 || patched_14_0_1;
     if (cfg.unlock_menu_fps && known_rr3_14_0_1) {
         bionic.SetSkipMenuUsleep(true);
@@ -712,10 +730,11 @@ int main(int argc, char** argv) {
 
     std::vector<std::string> unresolved;
     loader.ApplyRelocations(&unresolved);
-    std::fprintf(stdout, "[RR3] Loaded libRealRacing3.so (bias=0x%llx, sha256=%.16s..., build=%s, unresolved=%zu, quality=%s, online=%s, verbose=%s)\n",
+    std::fprintf(stdout, "[RR3] Loaded libRealRacing3.so (arch=%s, bias=0x%llx, sha256=%.16s..., build=%s, unresolved=%zu, quality=%s, online=%s, verbose=%s)\n",
+                 cpu.IsArm32() ? "ARMv7" : "ARM64",
                  static_cast<unsigned long long>(mod_rr3->load_bias),
                  mod_rr3->sha256_hex.c_str(),
-                 exact_stock_14_0_1 ? "stock-14.0.1" : (patched_14_0_1 ? "patched-14.0.1" : "unknown"),
+                 exact_stock_14_0_1 ? "stock-14.0.1" : (patched_14_0_1 ? "patched-14.0.1" : (cpu.IsArm32() ? "armv7" : "unknown")),
                  unresolved.size(),
                  QualityPresetToDisplayName(cfg.quality_preset),
                  cfg.online_mode ? "ON" : "OFF",
@@ -910,19 +929,28 @@ int main(int argc, char** argv) {
                 input.OnMouseClick();
                 float sx = 0.0f, sy = 0.0f;
                 map_mouse_to_render(e.button.x, e.button.y, sx, sy);
-                cpu.CallGuestWithF32(fn_touch_begin, {env_ptr, act, 0ULL}, {sx, sy});
+                cpu.CallGuestTyped(fn_touch_begin, {
+                    GuestCallArg::Ptr(env_ptr), GuestCallArg::Ptr(act),
+                    GuestCallArg::I32(0), GuestCallArg::F32(sx), GuestCallArg::F32(sy)
+                });
             } else if (e.type == SDL_MOUSEMOTION) {
                 input.OnMouseClick();
                 if (mouse_down && fn_touch_move) {
                     float sx = 0.0f, sy = 0.0f;
                     map_mouse_to_render(e.motion.x, e.motion.y, sx, sy);
-                    cpu.CallGuestWithF32(fn_touch_move, {env_ptr, act, 0ULL}, {sx, sy});
+                    cpu.CallGuestTyped(fn_touch_move, {
+                        GuestCallArg::Ptr(env_ptr), GuestCallArg::Ptr(act),
+                        GuestCallArg::I32(0), GuestCallArg::F32(sx), GuestCallArg::F32(sy)
+                    });
                 }
             } else if (e.type == SDL_MOUSEBUTTONUP && e.button.button == SDL_BUTTON_LEFT && mouse_down && fn_touch_end) {
                 mouse_down = false;
                 float sx = 0.0f, sy = 0.0f;
                 map_mouse_to_render(e.button.x, e.button.y, sx, sy);
-                cpu.CallGuestWithF32(fn_touch_end, {env_ptr, act, 0ULL, 1ULL}, {sx, sy});
+                cpu.CallGuestTyped(fn_touch_end, {
+                    GuestCallArg::Ptr(env_ptr), GuestCallArg::Ptr(act),
+                    GuestCallArg::I32(0), GuestCallArg::F32(sx), GuestCallArg::F32(sy), GuestCallArg::I32(1)
+                });
             } else if (e.type == SDL_TEXTINPUT && firemint.IsTextInputActive()) {
                 firemint.OnTextInput(e.text.text);
             } else if (e.type == SDL_KEYDOWN && firemint.IsTextInputActive() &&
@@ -971,10 +999,16 @@ int main(int argc, char** argv) {
             float ty = tt.ny * gles.RenderHeight();
             if (tt.state == 0 && elapsed_total >= tt.sec && fn_touch_begin) {
                 std::fprintf(stdout, "[RR3] Auto-tap DOWN at %.1fs (%.0f, %.0f)\n", elapsed_total, tx, ty);
-                cpu.CallGuestWithF32(fn_touch_begin, {env_ptr, act, 0ULL}, {tx, ty});
+                cpu.CallGuestTyped(fn_touch_begin, {
+                    GuestCallArg::Ptr(env_ptr), GuestCallArg::Ptr(act),
+                    GuestCallArg::I32(0), GuestCallArg::F32(tx), GuestCallArg::F32(ty)
+                });
                 tt.state = 1;
             } else if (tt.state == 1 && elapsed_total >= tt.sec + 0.08 && fn_touch_end) {
-                cpu.CallGuestWithF32(fn_touch_end, {env_ptr, act, 0ULL, 1ULL}, {tx, ty});
+                cpu.CallGuestTyped(fn_touch_end, {
+                    GuestCallArg::Ptr(env_ptr), GuestCallArg::Ptr(act),
+                    GuestCallArg::I32(0), GuestCallArg::F32(tx), GuestCallArg::F32(ty), GuestCallArg::I32(1)
+                });
                 tt.state = 2;
             }
         }

@@ -519,6 +519,41 @@ const T* CPtr(uint64_t v) {
     return reinterpret_cast<const T*>(static_cast<uintptr_t>(v));
 }
 
+constexpr uint32_t kGuestEglDisplay32 = 0x7E000001u;
+std::mutex g_sync_handle_mtx;
+std::unordered_map<uint32_t, void*> g_sync_handles;
+uint32_t g_next_sync_handle = 0x7E100001u;
+
+uint64_t WrapSyncHandle(const CpuContext& c, void* ptr) {
+    if (!ptr) return 0;
+    if (!c.IsArm32()) return reinterpret_cast<uint64_t>(ptr);
+    std::lock_guard<std::mutex> lk(g_sync_handle_mtx);
+    uint32_t h = g_next_sync_handle++;
+    g_sync_handles[h] = ptr;
+    return h;
+}
+
+void* UnwrapSyncHandle(const CpuContext& c, uint64_t h) {
+    if (!h) return nullptr;
+    if (!c.IsArm32()) return reinterpret_cast<void*>(static_cast<uintptr_t>(h));
+    std::lock_guard<std::mutex> lk(g_sync_handle_mtx);
+    auto it = g_sync_handles.find(static_cast<uint32_t>(h));
+    return it != g_sync_handles.end() ? it->second : nullptr;
+}
+
+void RemoveSyncHandle(const CpuContext& c, uint64_t h) {
+    if (!c.IsArm32() || !h) return;
+    std::lock_guard<std::mutex> lk(g_sync_handle_mtx);
+    g_sync_handles.erase(static_cast<uint32_t>(h));
+}
+
+EGLDisplay ResolveEglDisplay(const CpuContext& c, uint64_t raw, void* default_dpy) {
+    if (!raw || (c.IsArm32() && raw == kGuestEglDisplay32)) {
+        return static_cast<EGLDisplay>(default_dpy);
+    }
+    return reinterpret_cast<EGLDisplay>(static_cast<uintptr_t>(raw));
+}
+
 } // namespace
 
 GlesBridge::GlesBridge(CpuRuntime& cpu) : cpu_(cpu) {}
@@ -675,6 +710,11 @@ bool GlesBridge::Init(HWND hwnd, int width, int height, const PcConfig& cfg, int
             if (!keep_dxt &&
                 (tok.find("texture_compression_dxt") != std::string::npos ||
                  tok.find("texture_compression_s3tc") != std::string::npos)) {
+                continue;
+            }
+            if (cpu_.IsArm32() &&
+                (tok.find("mapbuffer") != std::string::npos ||
+                 tok.find("map_buffer_range") != std::string::npos)) {
                 continue;
             }
             if (!curated.empty()) curated.push_back(' ');
@@ -1109,14 +1149,17 @@ uint64_t GlesBridge::WrapDynamicProc(const char* name) {
 
     // ---- MapBuffer / MapBufferRange ----
     if (nm == "glMapBufferOES" || nm == "glMapBufferARB") {
+        if (cpu_.IsArm32()) { dynamic_stubs_[name] = 0; return 0; }
         auto f = reinterpret_cast<PFNGLMAPBUFFEROESPROC>(raw);
         return reg([f](CpuContext& c) { c.SetX(0, reinterpret_cast<uint64_t>(f(c.GetW(0), c.GetW(1)))); });
     }
     if (nm == "glUnmapBufferOES" || nm == "glUnmapBuffer" || nm == "glUnmapBufferARB") {
+        if (cpu_.IsArm32()) { dynamic_stubs_[name] = 0; return 0; }
         auto f = reinterpret_cast<PFNGLUNMAPBUFFEROESPROC>(raw);
         return reg([f](CpuContext& c) { c.SetW(0, f(c.GetW(0))); });
     }
     if (nm == "glMapBufferRangeEXT" || nm == "glMapBufferRange") {
+        if (cpu_.IsArm32()) { dynamic_stubs_[name] = 0; return 0; }
         auto f = reinterpret_cast<PFNGLMAPBUFFERRANGEEXTPROC>(raw);
         return reg([f](CpuContext& c) {
             void* p = f(c.GetW(0), static_cast<GLintptr>(c.GetX(1)),
@@ -1125,6 +1168,7 @@ uint64_t GlesBridge::WrapDynamicProc(const char* name) {
         });
     }
     if (nm == "glFlushMappedBufferRangeEXT" || nm == "glFlushMappedBufferRange") {
+        if (cpu_.IsArm32()) { dynamic_stubs_[name] = 0; return 0; }
         auto f = reinterpret_cast<PFNGLFLUSHMAPPEDBUFFERRANGEEXTPROC>(raw);
         return reg([f](CpuContext& c) {
             f(c.GetW(0), static_cast<GLintptr>(c.GetX(1)), static_cast<GLsizeiptr>(c.GetX(2)));
@@ -1248,42 +1292,63 @@ uint64_t GlesBridge::WrapDynamicProc(const char* name) {
     if (nm == "glFenceSync" || nm == "glFenceSyncAPPLE") {
         auto f = reinterpret_cast<PFNGLFENCESYNCPROC>(raw);
         return reg([f](CpuContext& c) {
-            c.SetX(0, reinterpret_cast<uint64_t>(f(c.GetW(0), c.GetW(1))));
+            c.SetX(0, WrapSyncHandle(c, f(c.GetW(0), c.GetW(1))));
         });
     }
     if (nm == "glDeleteSync" || nm == "glDeleteSyncAPPLE") {
         auto f = reinterpret_cast<PFNGLDELETESYNCPROC>(raw);
-        return reg([f](CpuContext& c) { f(reinterpret_cast<GLsync>(c.GetX(0))); });
+        return reg([f](CpuContext& c) {
+            uint64_t h = c.GetX(0);
+            f(static_cast<GLsync>(UnwrapSyncHandle(c, h)));
+            RemoveSyncHandle(c, h);
+        });
     }
     if (nm == "glClientWaitSync" || nm == "glClientWaitSyncAPPLE") {
         auto f = reinterpret_cast<PFNGLCLIENTWAITSYNCPROC>(raw);
         return reg([f](CpuContext& c) {
-            c.SetW(0, f(reinterpret_cast<GLsync>(c.GetX(0)), c.GetW(1), c.GetX(2)));
+            auto a = c.Args();
+            GLsync s = static_cast<GLsync>(UnwrapSyncHandle(c, a.NextPtr()));
+            GLbitfield flags = a.NextU32();
+            GLuint64 timeout = a.NextU64();
+            c.SetW(0, f(s, flags, timeout));
         });
     }
     if (nm == "glWaitSync" || nm == "glWaitSyncAPPLE") {
         auto f = reinterpret_cast<PFNGLWAITSYNCPROC>(raw);
-        return reg([f](CpuContext& c) { f(reinterpret_cast<GLsync>(c.GetX(0)), c.GetW(1), c.GetX(2)); });
+        return reg([f](CpuContext& c) {
+            auto a = c.Args();
+            GLsync s = static_cast<GLsync>(UnwrapSyncHandle(c, a.NextPtr()));
+            GLbitfield flags = a.NextU32();
+            GLuint64 timeout = a.NextU64();
+            f(s, flags, timeout);
+        });
     }
     if (nm == "eglCreateSyncKHR") {
         auto f = reinterpret_cast<PFNEGLCREATESYNCKHRPROC>(raw);
         return reg([this, f](CpuContext& c) {
-            EGLDisplay dpy = c.GetX(0) ? reinterpret_cast<EGLDisplay>(c.GetX(0)) : static_cast<EGLDisplay>(display_);
-            c.SetX(0, reinterpret_cast<uint64_t>(f(dpy, c.GetW(1), CPtr<EGLint>(c.GetX(2)))));
+            EGLDisplay dpy = ResolveEglDisplay(c, c.GetX(0), display_);
+            c.SetX(0, WrapSyncHandle(c, f(dpy, c.GetW(1), CPtr<EGLint>(c.GetX(2)))));
         });
     }
     if (nm == "eglDestroySyncKHR") {
         auto f = reinterpret_cast<PFNEGLDESTROYSYNCKHRPROC>(raw);
         return reg([this, f](CpuContext& c) {
-            EGLDisplay dpy = c.GetX(0) ? reinterpret_cast<EGLDisplay>(c.GetX(0)) : static_cast<EGLDisplay>(display_);
-            c.SetW(0, f(dpy, reinterpret_cast<EGLSyncKHR>(c.GetX(1))));
+            EGLDisplay dpy = ResolveEglDisplay(c, c.GetX(0), display_);
+            uint64_t h = c.GetX(1);
+            EGLBoolean r = f(dpy, UnwrapSyncHandle(c, h));
+            RemoveSyncHandle(c, h);
+            c.SetW(0, r);
         });
     }
     if (nm == "eglClientWaitSyncKHR") {
         auto f = reinterpret_cast<PFNEGLCLIENTWAITSYNCKHRPROC>(raw);
         return reg([this, f](CpuContext& c) {
-            EGLDisplay dpy = c.GetX(0) ? reinterpret_cast<EGLDisplay>(c.GetX(0)) : static_cast<EGLDisplay>(display_);
-            c.SetW(0, static_cast<uint32_t>(f(dpy, reinterpret_cast<EGLSyncKHR>(c.GetX(1)), c.GetW(2), c.GetX(3))));
+            auto a = c.Args();
+            EGLDisplay dpy = ResolveEglDisplay(c, a.NextPtr(), display_);
+            EGLSyncKHR s = UnwrapSyncHandle(c, a.NextPtr());
+            EGLint flags = static_cast<EGLint>(a.NextU32());
+            EGLTimeKHR timeout = a.NextU64();
+            c.SetW(0, static_cast<uint32_t>(f(dpy, s, flags, timeout)));
         });
     }
 
@@ -1315,8 +1380,9 @@ uint64_t GlesBridge::WrapDynamicProc(const char* name) {
     }
     if (nm == "glGetStringi") {
         auto f = reinterpret_cast<PFNGLGETSTRINGIPROC>(raw);
-        return reg([f](CpuContext& c) {
-            c.SetX(0, reinterpret_cast<uint64_t>(f(c.GetW(0), c.GetW(1))));
+        return reg([this, f](CpuContext& c) {
+            const char* s = reinterpret_cast<const char*>(f(c.GetW(0), c.GetW(1)));
+            c.SetX(0, s ? cpu_.InternGuestString(s) : 0);
         });
     }
 
@@ -1335,12 +1401,16 @@ void GlesBridge::RegisterSymbols(ElfLoader& loader) {
 
     // ---- 3 EGL symbols ----
     fn("eglGetDisplay", [this](CpuContext& c) {
-        c.SetX(0, reinterpret_cast<uint64_t>(display_));
+        if (c.IsArm32()) {
+            c.SetX(0, display_ ? static_cast<uint64_t>(kGuestEglDisplay32) : 0ULL);
+        } else {
+            c.SetX(0, reinterpret_cast<uint64_t>(display_));
+        }
     });
     fn("eglQueryString", [this](CpuContext& c) {
-        EGLDisplay dpy = c.GetX(0) ? reinterpret_cast<EGLDisplay>(c.GetX(0)) : static_cast<EGLDisplay>(display_);
+        EGLDisplay dpy = ResolveEglDisplay(c, c.GetX(0), display_);
         const char* s = eglQueryString(dpy, static_cast<EGLint>(c.GetW(1)));
-        c.SetX(0, reinterpret_cast<uint64_t>(s));
+        c.SetX(0, s ? cpu_.InternGuestString(s) : 0ULL);
     });
     fn("eglGetProcAddress", [this](CpuContext& c) {
         const char* name = CPtr<char>(c.GetX(0));
@@ -1573,19 +1643,19 @@ void GlesBridge::RegisterSymbols(ElfLoader& loader) {
     fn("glGetString", [this](CpuContext& c) {
         GLenum name = c.GetW(0);
         if (name == GL_RENDERER && !renderer_override_.empty()) {
-            c.SetX(0, reinterpret_cast<uint64_t>(renderer_override_.c_str()));
+            c.SetX(0, cpu_.InternGuestString(renderer_override_.c_str()));
             return;
         }
         if (name == GL_VERSION) {
-            static const char* kEs2Ver = "OpenGL ES 2.0 (ANGLE D3D11)";
-            c.SetX(0, reinterpret_cast<uint64_t>(kEs2Ver));
+            c.SetX(0, cpu_.InternGuestString("OpenGL ES 2.0 (ANGLE D3D11)"));
             return;
         }
         if (name == GL_EXTENSIONS && !guest_extensions_.empty()) {
-            c.SetX(0, reinterpret_cast<uint64_t>(guest_extensions_.c_str()));
+            c.SetX(0, cpu_.InternGuestString(guest_extensions_.c_str()));
             return;
         }
-        c.SetX(0, reinterpret_cast<uint64_t>(glGetString(name)));
+        const char* s = reinterpret_cast<const char*>(glGetString(name));
+        c.SetX(0, s ? cpu_.InternGuestString(s) : 0ULL);
     });
     fn("glGetTexParameterfv", [](CpuContext& c) { glGetTexParameterfv(c.GetW(0), c.GetW(1), Ptr<GLfloat>(c.GetX(2))); });
     fn("glGetTexParameteriv", [](CpuContext& c) { glGetTexParameteriv(c.GetW(0), c.GetW(1), Ptr<GLint>(c.GetX(2))); });
@@ -1595,7 +1665,9 @@ void GlesBridge::RegisterSymbols(ElfLoader& loader) {
     fn("glGetUniformfv", [](CpuContext& c) { glGetUniformfv(c.GetW(0), static_cast<GLint>(c.GetW(1)), Ptr<GLfloat>(c.GetX(2))); });
     fn("glGetUniformiv", [](CpuContext& c) { glGetUniformiv(c.GetW(0), static_cast<GLint>(c.GetW(1)), Ptr<GLint>(c.GetX(2))); });
     fn("glGetVertexAttribPointerv", [](CpuContext& c) {
-        glGetVertexAttribPointerv(c.GetW(0), c.GetW(1), Ptr<void*>(c.GetX(2)));
+        void* out = nullptr;
+        glGetVertexAttribPointerv(c.GetW(0), c.GetW(1), &out);
+        c.WritePtr(c.GetX(2), reinterpret_cast<uint64_t>(out));
     });
     fn("glGetVertexAttribfv", [](CpuContext& c) { glGetVertexAttribfv(c.GetW(0), c.GetW(1), Ptr<GLfloat>(c.GetX(2))); });
     fn("glGetVertexAttribiv", [](CpuContext& c) { glGetVertexAttribiv(c.GetW(0), c.GetW(1), Ptr<GLint>(c.GetX(2))); });
@@ -1633,8 +1705,10 @@ void GlesBridge::RegisterSymbols(ElfLoader& loader) {
         glRenderbufferStorage(c.GetW(0), c.GetW(1), static_cast<GLsizei>(c.GetW(2)), static_cast<GLsizei>(c.GetW(3)));
     });
     fn("glSampleCoverage", [](CpuContext& c) {
-        // AAPCS64: float in S0, GLboolean (first int arg) in W0!
-        glSampleCoverage(c.GetS(0), static_cast<GLboolean>(c.GetW(0)));
+        auto a = c.Args();
+        GLfloat val = a.NextF32();
+        GLboolean inv = static_cast<GLboolean>(a.NextU32());
+        glSampleCoverage(val, inv);
     });
     fn("glScissor", [](CpuContext& c) {
         glScissor(static_cast<GLint>(c.GetW(0)), static_cast<GLint>(c.GetW(1)),
@@ -1645,8 +1719,19 @@ void GlesBridge::RegisterSymbols(ElfLoader& loader) {
                        c.GetW(2), CPtr<void>(c.GetX(3)), static_cast<GLsizei>(c.GetW(4)));
     });
     fn("glShaderSource", [](CpuContext& c) {
-        glShaderSource(c.GetW(0), static_cast<GLsizei>(c.GetW(1)),
-                       CPtr<const GLchar*>(c.GetX(2)), CPtr<GLint>(c.GetX(3)));
+        GLuint sh = c.GetW(0);
+        GLsizei count = static_cast<GLsizei>(c.GetW(1));
+        uint64_t str_arr = c.GetX(2);
+        const GLint* lengths = CPtr<GLint>(c.GetX(3));
+        if (c.IsArm32() && str_arr && count > 0) {
+            std::vector<const GLchar*> ptrs(static_cast<size_t>(count));
+            for (GLsizei i = 0; i < count; ++i) {
+                ptrs[static_cast<size_t>(i)] = CPtr<GLchar>(c.ReadPtr(str_arr + static_cast<uint64_t>(i) * 4));
+            }
+            glShaderSource(sh, count, ptrs.data(), lengths);
+            return;
+        }
+        glShaderSource(sh, count, CPtr<const GLchar*>(str_arr), lengths);
     });
     fn("glStencilFunc", [](CpuContext& c) {
         glStencilFunc(c.GetW(0), static_cast<GLint>(c.GetW(1)), c.GetW(2));
@@ -1665,8 +1750,10 @@ void GlesBridge::RegisterSymbols(ElfLoader& loader) {
                      CPtr<void>(c.ReadStackU64(0)));
     });
     fn("glTexParameterf", [this](CpuContext& c) {
-        GLenum target = c.GetW(0), pname = c.GetW(1);
-        GLfloat param = c.GetS(0);
+        auto a = c.Args();
+        GLenum target = a.NextU32();
+        GLenum pname = a.NextU32();
+        GLfloat param = a.NextF32();
         if (pname == kGlTextureMaxAnisotropyExt && applied_anisotropy_ > param) {
             param = applied_anisotropy_;
         }
@@ -1691,19 +1778,38 @@ void GlesBridge::RegisterSymbols(ElfLoader& loader) {
     });
 
     // ---- Uniforms ----
-    fn("glUniform1f", [](CpuContext& c) { glUniform1f(static_cast<GLint>(c.GetW(0)), c.GetS(0)); });
+    fn("glUniform1f", [](CpuContext& c) {
+        auto a = c.Args();
+        GLint loc = static_cast<GLint>(a.NextU32());
+        glUniform1f(loc, a.NextF32());
+    });
     fn("glUniform1fv", [](CpuContext& c) { glUniform1fv(static_cast<GLint>(c.GetW(0)), static_cast<GLsizei>(c.GetW(1)), CPtr<GLfloat>(c.GetX(2))); });
     fn("glUniform1i", [](CpuContext& c) { glUniform1i(static_cast<GLint>(c.GetW(0)), static_cast<GLint>(c.GetW(1))); });
     fn("glUniform1iv", [](CpuContext& c) { glUniform1iv(static_cast<GLint>(c.GetW(0)), static_cast<GLsizei>(c.GetW(1)), CPtr<GLint>(c.GetX(2))); });
-    fn("glUniform2f", [](CpuContext& c) { glUniform2f(static_cast<GLint>(c.GetW(0)), c.GetS(0), c.GetS(1)); });
+    fn("glUniform2f", [](CpuContext& c) {
+        auto a = c.Args();
+        GLint loc = static_cast<GLint>(a.NextU32());
+        GLfloat v0 = a.NextF32(), v1 = a.NextF32();
+        glUniform2f(loc, v0, v1);
+    });
     fn("glUniform2fv", [](CpuContext& c) { glUniform2fv(static_cast<GLint>(c.GetW(0)), static_cast<GLsizei>(c.GetW(1)), CPtr<GLfloat>(c.GetX(2))); });
     fn("glUniform2i", [](CpuContext& c) { glUniform2i(static_cast<GLint>(c.GetW(0)), static_cast<GLint>(c.GetW(1)), static_cast<GLint>(c.GetW(2))); });
     fn("glUniform2iv", [](CpuContext& c) { glUniform2iv(static_cast<GLint>(c.GetW(0)), static_cast<GLsizei>(c.GetW(1)), CPtr<GLint>(c.GetX(2))); });
-    fn("glUniform3f", [](CpuContext& c) { glUniform3f(static_cast<GLint>(c.GetW(0)), c.GetS(0), c.GetS(1), c.GetS(2)); });
+    fn("glUniform3f", [](CpuContext& c) {
+        auto a = c.Args();
+        GLint loc = static_cast<GLint>(a.NextU32());
+        GLfloat v0 = a.NextF32(), v1 = a.NextF32(), v2 = a.NextF32();
+        glUniform3f(loc, v0, v1, v2);
+    });
     fn("glUniform3fv", [](CpuContext& c) { glUniform3fv(static_cast<GLint>(c.GetW(0)), static_cast<GLsizei>(c.GetW(1)), CPtr<GLfloat>(c.GetX(2))); });
     fn("glUniform3i", [](CpuContext& c) { glUniform3i(static_cast<GLint>(c.GetW(0)), static_cast<GLint>(c.GetW(1)), static_cast<GLint>(c.GetW(2)), static_cast<GLint>(c.GetW(3))); });
     fn("glUniform3iv", [](CpuContext& c) { glUniform3iv(static_cast<GLint>(c.GetW(0)), static_cast<GLsizei>(c.GetW(1)), CPtr<GLint>(c.GetX(2))); });
-    fn("glUniform4f", [](CpuContext& c) { glUniform4f(static_cast<GLint>(c.GetW(0)), c.GetS(0), c.GetS(1), c.GetS(2), c.GetS(3)); });
+    fn("glUniform4f", [](CpuContext& c) {
+        auto a = c.Args();
+        GLint loc = static_cast<GLint>(a.NextU32());
+        GLfloat v0 = a.NextF32(), v1 = a.NextF32(), v2 = a.NextF32(), v3 = a.NextF32();
+        glUniform4f(loc, v0, v1, v2, v3);
+    });
     fn("glUniform4fv", [](CpuContext& c) { glUniform4fv(static_cast<GLint>(c.GetW(0)), static_cast<GLsizei>(c.GetW(1)), CPtr<GLfloat>(c.GetX(2))); });
     fn("glUniform4i", [](CpuContext& c) {
         glUniform4i(static_cast<GLint>(c.GetW(0)), static_cast<GLint>(c.GetW(1)),
@@ -1725,13 +1831,32 @@ void GlesBridge::RegisterSymbols(ElfLoader& loader) {
 
     fn("glUseProgram", [](CpuContext& c) { glUseProgram(c.GetW(0)); });
     fn("glValidateProgram", [](CpuContext& c) { glValidateProgram(c.GetW(0)); });
-    fn("glVertexAttrib1f", [](CpuContext& c) { glVertexAttrib1f(c.GetW(0), c.GetS(0)); });
+    fn("glVertexAttrib1f", [](CpuContext& c) {
+        auto a = c.Args();
+        GLuint idx = a.NextU32();
+        glVertexAttrib1f(idx, a.NextF32());
+    });
     fn("glVertexAttrib1fv", [](CpuContext& c) { glVertexAttrib1fv(c.GetW(0), CPtr<GLfloat>(c.GetX(1))); });
-    fn("glVertexAttrib2f", [](CpuContext& c) { glVertexAttrib2f(c.GetW(0), c.GetS(0), c.GetS(1)); });
+    fn("glVertexAttrib2f", [](CpuContext& c) {
+        auto a = c.Args();
+        GLuint idx = a.NextU32();
+        GLfloat v0 = a.NextF32(), v1 = a.NextF32();
+        glVertexAttrib2f(idx, v0, v1);
+    });
     fn("glVertexAttrib2fv", [](CpuContext& c) { glVertexAttrib2fv(c.GetW(0), CPtr<GLfloat>(c.GetX(1))); });
-    fn("glVertexAttrib3f", [](CpuContext& c) { glVertexAttrib3f(c.GetW(0), c.GetS(0), c.GetS(1), c.GetS(2)); });
+    fn("glVertexAttrib3f", [](CpuContext& c) {
+        auto a = c.Args();
+        GLuint idx = a.NextU32();
+        GLfloat v0 = a.NextF32(), v1 = a.NextF32(), v2 = a.NextF32();
+        glVertexAttrib3f(idx, v0, v1, v2);
+    });
     fn("glVertexAttrib3fv", [](CpuContext& c) { glVertexAttrib3fv(c.GetW(0), CPtr<GLfloat>(c.GetX(1))); });
-    fn("glVertexAttrib4f", [](CpuContext& c) { glVertexAttrib4f(c.GetW(0), c.GetS(0), c.GetS(1), c.GetS(2), c.GetS(3)); });
+    fn("glVertexAttrib4f", [](CpuContext& c) {
+        auto a = c.Args();
+        GLuint idx = a.NextU32();
+        GLfloat v0 = a.NextF32(), v1 = a.NextF32(), v2 = a.NextF32(), v3 = a.NextF32();
+        glVertexAttrib4f(idx, v0, v1, v2, v3);
+    });
     fn("glVertexAttrib4fv", [](CpuContext& c) { glVertexAttrib4fv(c.GetW(0), CPtr<GLfloat>(c.GetX(1))); });
     fn("glVertexAttribPointer", [](CpuContext& c) {
         glVertexAttribPointer(c.GetW(0), static_cast<GLint>(c.GetW(1)), c.GetW(2),

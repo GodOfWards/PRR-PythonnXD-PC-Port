@@ -885,6 +885,26 @@ void TestConfigQualityVerboseAndDistTools() {
             CHECK(!fs::exists(ud_ov / ".depot" / "asset_list_base.txtCache.txt", ec));
             CHECK(fs::is_regular_file(ud_ov / "doc" / "character.2.dat", ec));
         }
+
+        // Verify 32-bit ARMv7 APK extraction + status detection when v3.6.0 APK is present locally
+        const fs::path apk360(R"(D:\Real Racing 3\com.ea.games.r3_row. 3.6.0 .apk)");
+        const fs::path data360(R"(D:\Real Racing 3\com.ea.games.r3_row)");
+        if (fs::is_regular_file(apk360, ec) && fs::is_directory(data360 / ".depot", ec)) {
+            const fs::path base32 = tmp / "port_arm32";
+            fs::create_directories(base32, ec);
+            PcConfig c32;
+            c32.readonly_files_dir = data360.string();
+            std::string prof_id, emsg;
+            CHECK(ExtractApkToVersionProfile(apk360, base32, c32, prof_id, emsg));
+            CHECK(fs::is_regular_file(base32 / "versions" / prof_id / "work_bins" / "lib" / "armeabi-v7a" / "libRealRacing3.so", ec));
+            GuestArch detected = GuestArch::Arm64;
+            CHECK(ElfLoader::DetectElfArch(base32 / "versions" / prof_id / "work_bins" / "lib" / "armeabi-v7a" / "libRealRacing3.so", detected));
+            CHECK(detected == GuestArch::Arm32);
+
+            GameDataStatus st32 = CheckGameDataStatus(c32);
+            CHECK(st32.CanLaunch() && st32.is_arm32);
+            CHECK(st32.summary.find("32-bit") != std::string::npos);
+        }
     }
 
     fs::remove_all(tmp, ec);

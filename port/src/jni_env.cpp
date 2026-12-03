@@ -27,6 +27,60 @@ struct GuestJniNativeMethod {
     uint64_t fn_ptr;
 };
 
+struct GuestJniNativeMethod32 {
+    uint32_t name_ptr;
+    uint32_t sig_ptr;
+    uint32_t fn_ptr;
+};
+
+void* EnsureGuestUtf8(CpuRuntime& cpu, JniObject& o) {
+    if (!cpu.IsArm32()) return const_cast<char*>(o.utf8.c_str());
+    if (!o.guest_utf8) {
+        o.owner_cpu = &cpu;
+        size_t sz = o.utf8.size() + 1;
+        o.guest_utf8 = cpu.AllocGuestMem(sz, 8);
+        if (o.guest_utf8) std::memcpy(o.guest_utf8, o.utf8.c_str(), sz);
+    }
+    return o.guest_utf8;
+}
+
+void* EnsureGuestUtf16(CpuRuntime& cpu, JniObject& o) {
+    if (o.utf16.empty()) o.utf16.push_back(0);
+    if (!cpu.IsArm32()) return o.utf16.data();
+    if (!o.guest_utf16) {
+        o.owner_cpu = &cpu;
+        size_t sz = (o.utf16.size() + 1) * sizeof(uint16_t);
+        o.guest_utf16 = cpu.AllocGuestMem(sz, 8);
+        if (o.guest_utf16) {
+            std::memcpy(o.guest_utf16, o.utf16.data(), o.utf16.size() * sizeof(uint16_t));
+            static_cast<uint16_t*>(o.guest_utf16)[o.utf16.size()] = 0;
+        }
+    }
+    return o.guest_utf16;
+}
+
+void* EnsureGuestBytes(CpuRuntime& cpu, JniObject& o, bool sync_from_host) {
+    if (!cpu.IsArm32()) {
+        if (o.bytes.empty()) o.bytes.reserve(8);
+        return o.bytes.data();
+    }
+    size_t need = std::max<size_t>(o.bytes.size(), 8);
+    if (!o.guest_bytes || o.guest_bytes_cap < need) {
+        if (o.guest_bytes && o.owner_cpu) o.owner_cpu->FreeGuestMem(o.guest_bytes);
+        o.owner_cpu = &cpu;
+        o.guest_bytes = cpu.AllocGuestMem(need, 16);
+        o.guest_bytes_cap = o.guest_bytes ? need : 0;
+        if (o.guest_bytes && !o.bytes.empty()) {
+            std::memcpy(o.guest_bytes, o.bytes.data(), o.bytes.size());
+        } else if (o.guest_bytes) {
+            std::memset(o.guest_bytes, 0, need);
+        }
+    } else if (sync_from_host && !o.bytes.empty()) {
+        std::memcpy(o.guest_bytes, o.bytes.data(), o.bytes.size());
+    }
+    return o.guest_bytes;
+}
+
 // Per-thread JNI exception + local frame stack
 struct JniThreadState {
     uint64_t pending_exception = 0;
@@ -85,28 +139,50 @@ size_t ElemSizeForArrayKind(JniObject::Kind k) {
 
 } // namespace
 
-FakeJvm::FakeJvm(CpuRuntime& cpu) : cpu_(cpu) {
-    // Allocate guest-readable JNI tables via VirtualAlloc so pointers remain fixed for process lifetime.
-    void* mem = VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-    auto* slots = static_cast<uint64_t*>(mem);
-    env_vtable_ = slots;          // slots 0..235 (1888 bytes)
-    vm_vtable_ = slots + 256;     // slots 0..7   (64 bytes)
-    env_instance_ = slots + 280;  // *env_instance_ = env_vtable_
-    vm_instance_ = slots + 282;   // *vm_instance_  = vm_vtable_
+JniObject::~JniObject() {
+    if (owner_cpu) {
+        if (guest_utf8) owner_cpu->FreeGuestMem(guest_utf8);
+        if (guest_utf16) owner_cpu->FreeGuestMem(guest_utf16);
+        if (guest_bytes) owner_cpu->FreeGuestMem(guest_bytes);
+    }
+}
 
-    *env_instance_ = reinterpret_cast<uint64_t>(env_vtable_);
-    *vm_instance_ = reinterpret_cast<uint64_t>(vm_vtable_);
-    jni_env_ptr_ = reinterpret_cast<uint64_t>(env_instance_);
-    java_vm_ptr_ = reinterpret_cast<uint64_t>(vm_instance_);
+FakeJvm::FakeJvm(CpuRuntime& cpu) : cpu_(cpu) {
+    // Allocate guest-readable JNI tables via cpu_.AllocVirtual so pointers sit < 4GB in Arm32.
+    table_mem_ = cpu_.AllocVirtual(4096);
+    if (cpu_.IsArm32()) {
+        auto* slots = static_cast<uint32_t*>(table_mem_);
+        env_vtable32_ = slots;          // slots 0..235 (944 bytes)
+        vm_vtable32_ = slots + 256;     // slots 0..7   (32 bytes)
+        env_instance32_ = slots + 280;  // *env_instance32_ = env_vtable32_
+        vm_instance32_ = slots + 282;   // *vm_instance32_  = vm_vtable32_
+        *env_instance32_ = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(env_vtable32_));
+        *vm_instance32_ = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(vm_vtable32_));
+        jni_env_ptr_ = reinterpret_cast<uint64_t>(env_instance32_);
+        java_vm_ptr_ = reinterpret_cast<uint64_t>(vm_instance32_);
+    } else {
+        auto* slots = static_cast<uint64_t*>(table_mem_);
+        env_vtable_ = slots;          // slots 0..235 (1888 bytes)
+        vm_vtable_ = slots + 256;     // slots 0..7   (64 bytes)
+        env_instance_ = slots + 280;  // *env_instance_ = env_vtable_
+        vm_instance_ = slots + 282;   // *vm_instance_  = vm_vtable_
+        *env_instance_ = reinterpret_cast<uint64_t>(env_vtable_);
+        *vm_instance_ = reinterpret_cast<uint64_t>(vm_vtable_);
+        jni_env_ptr_ = reinterpret_cast<uint64_t>(env_instance_);
+        java_vm_ptr_ = reinterpret_cast<uint64_t>(vm_instance_);
+    }
 
     InitTables();
     InitBuiltinClasses();
 }
 
 FakeJvm::~FakeJvm() {
-    if (env_vtable_) {
-        VirtualFree(env_vtable_, 0, MEM_RELEASE);
+    objects_.clear();
+    if (table_mem_) {
+        cpu_.FreeVirtual(table_mem_);
+        table_mem_ = nullptr;
         env_vtable_ = nullptr;
+        env_vtable32_ = nullptr;
     }
 }
 
@@ -287,6 +363,7 @@ uint64_t FakeJvm::NewDirectByteBuffer(void* host_ptr, size_t capacity, bool take
         if (host_ptr && capacity) std::memcpy(obj->bytes.data(), host_ptr, capacity);
         obj->external_direct_ptr = nullptr;
         obj->direct_capacity = capacity;
+        if (cpu_.IsArm32()) EnsureGuestBytes(cpu_, *obj, true);
     } else {
         obj->external_direct_ptr = host_ptr;
         obj->direct_capacity = capacity;
@@ -300,6 +377,7 @@ uint64_t FakeJvm::NewDirectByteBufferOwned(std::vector<uint8_t> data) {
     obj->class_name = "java/nio/DirectByteBuffer";
     obj->direct_capacity = data.size();
     obj->bytes = std::move(data);
+    if (cpu_.IsArm32()) EnsureGuestBytes(cpu_, *obj, true);
     return AllocHandle(std::move(obj));
 }
 
@@ -483,6 +561,31 @@ uint64_t FakeJvm::ResolveFieldId(uint64_t cls_handle, const char* name, const ch
 std::vector<JniVal> FakeJvm::ExtractArgsVariadic(CpuContext& c, const std::vector<char>& types, int first_gp) {
     std::vector<JniVal> args;
     args.reserve(types.size());
+    if (c.IsArm32()) {
+        auto a = c.Args(first_gp);
+        for (char t : types) {
+            JniVal v{};
+            if (t == 'F' || t == 'D') {
+                // C variadic promotion widens float to double on AAPCS32 softfp.
+                double d = a.NextF64();
+                v.f64 = d;
+                v.f32 = static_cast<float>(d);
+            } else if (t == 'J') {
+                v.u64 = a.NextU64();
+            } else {
+                uint32_t raw = a.NextU32();
+                if (t == 'Z') v.u64 = (raw & 0xFFu) ? 1 : 0;
+                else if (t == 'B') v.u64 = static_cast<uint64_t>(static_cast<int64_t>(static_cast<int8_t>(raw)));
+                else if (t == 'C') v.u64 = raw & 0xFFFFu;
+                else if (t == 'S') v.u64 = static_cast<uint64_t>(static_cast<int64_t>(static_cast<int16_t>(raw)));
+                else if (t == 'I') v.u64 = static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(raw)));
+                else v.u64 = static_cast<uint64_t>(raw); // L, [
+            }
+            args.push_back(v);
+        }
+        return args;
+    }
+
     int gp = first_gp;
     int fp = 0;
     size_t stack_slot = 0;
@@ -513,11 +616,45 @@ std::vector<JniVal> FakeJvm::ExtractArgsVariadic(CpuContext& c, const std::vecto
     return args;
 }
 
-std::vector<JniVal> FakeJvm::ExtractArgsVaList(CpuContext&, const std::vector<char>& types, uint64_t valist_addr) {
+std::vector<JniVal> FakeJvm::ExtractArgsVaList(CpuContext& c, const std::vector<char>& types, uint64_t valist_addr) {
     std::vector<JniVal> args;
     if (!valist_addr) return args;
-    Aarch64VaList vl = *reinterpret_cast<const Aarch64VaList*>(static_cast<uintptr_t>(valist_addr));
     args.reserve(types.size());
+    if (c.IsArm32()) {
+        // ARM32 AAPCS passes va_list (__ap pointer) by value.
+        uint64_t ap = valist_addr;
+        for (char t : types) {
+            JniVal v{};
+            if (t == 'F' || t == 'D') {
+                ap = (ap + 7ULL) & ~7ULL;
+                double d = 0.0;
+                std::memcpy(&d, reinterpret_cast<const void*>(static_cast<uintptr_t>(ap)), sizeof(d));
+                ap += 8;
+                v.f64 = d;
+                v.f32 = static_cast<float>(d);
+            } else if (t == 'J') {
+                ap = (ap + 7ULL) & ~7ULL;
+                uint64_t raw = 0;
+                std::memcpy(&raw, reinterpret_cast<const void*>(static_cast<uintptr_t>(ap)), sizeof(raw));
+                ap += 8;
+                v.u64 = raw;
+            } else {
+                uint32_t raw = 0;
+                std::memcpy(&raw, reinterpret_cast<const void*>(static_cast<uintptr_t>(ap)), sizeof(raw));
+                ap += 4;
+                if (t == 'Z') v.u64 = (raw & 0xFFu) ? 1 : 0;
+                else if (t == 'B') v.u64 = static_cast<uint64_t>(static_cast<int64_t>(static_cast<int8_t>(raw)));
+                else if (t == 'C') v.u64 = raw & 0xFFFFu;
+                else if (t == 'S') v.u64 = static_cast<uint64_t>(static_cast<int64_t>(static_cast<int16_t>(raw)));
+                else if (t == 'I') v.u64 = static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(raw)));
+                else v.u64 = static_cast<uint64_t>(raw);
+            }
+            args.push_back(v);
+        }
+        return args;
+    }
+
+    Aarch64VaList vl = *reinterpret_cast<const Aarch64VaList*>(static_cast<uintptr_t>(valist_addr));
 
     for (char t : types) {
         JniVal v{};
@@ -569,6 +706,7 @@ std::vector<JniVal> FakeJvm::ExtractArgsArray(const std::vector<char>& types, ui
     std::vector<JniVal> args;
     args.reserve(types.size());
     const auto* vals = reinterpret_cast<const uint64_t*>(static_cast<uintptr_t>(jvalues_addr));
+    const bool a32 = cpu_.IsArm32();
     for (size_t i = 0; i < types.size(); ++i) {
         JniVal v{};
         uint64_t raw = vals ? vals[i] : 0;
@@ -580,6 +718,18 @@ std::vector<JniVal> FakeJvm::ExtractArgsArray(const std::vector<char>& types, ui
         } else if (t == 'D') {
             std::memcpy(&v.f64, &raw, 8);
             v.f32 = static_cast<float>(v.f64);
+        } else if (t == 'Z') {
+            v.u64 = (raw & 0xFFu) ? 1 : 0;
+        } else if (t == 'B') {
+            v.u64 = static_cast<uint64_t>(static_cast<int64_t>(static_cast<int8_t>(raw)));
+        } else if (t == 'C') {
+            v.u64 = raw & 0xFFFFu;
+        } else if (t == 'S') {
+            v.u64 = static_cast<uint64_t>(static_cast<int64_t>(static_cast<int16_t>(raw)));
+        } else if (t == 'I') {
+            v.u64 = static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(raw)));
+        } else if (t == 'L' && a32) {
+            v.u64 = raw & 0xFFFFFFFFULL;
         } else {
             v.u64 = raw;
         }
@@ -598,7 +748,8 @@ void FakeJvm::WriteReturnValue(CpuContext& c, const JniVal& v, char ret_type) {
         case 'C': c.SetW(0, static_cast<uint32_t>(v.u64 & 0xFFFF)); break;
         case 'S': c.SetW(0, static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(v.u64)))); break;
         case 'I': c.SetW(0, static_cast<uint32_t>(v.u64)); break;
-        default:  c.SetX(0, v.u64); break; // J, L, [
+        case 'J': c.SetU64Ret(v.u64); break;
+        default:  c.SetX(0, v.u64); break; // L, [
     }
 }
 
@@ -622,41 +773,46 @@ void FakeJvm::DispatchMethodCall(CpuContext& c, uint64_t target, uint64_t mid,
 }
 
 void FakeJvm::InitTables() {
+    auto write_env_slot = [&](int idx, uint64_t addr) {
+        if (cpu_.IsArm32()) env_vtable32_[idx] = static_cast<uint32_t>(addr);
+        else env_vtable_[idx] = addr;
+    };
+    auto write_vm_slot = [&](int idx, uint64_t addr) {
+        if (cpu_.IsArm32()) vm_vtable32_[idx] = static_cast<uint32_t>(addr);
+        else vm_vtable_[idx] = addr;
+    };
     auto set_env = [&](int idx, const char* name, SvcHandlerFn handler) {
-        env_vtable_[idx] = cpu_.AllocateSvcStub(std::string("JNI::") + name, std::move(handler));
+        write_env_slot(idx, cpu_.AllocateSvcStub(std::string("JNI::") + name, std::move(handler)));
     };
     auto set_vm = [&](int idx, const char* name, SvcHandlerFn handler) {
-        vm_vtable_[idx] = cpu_.AllocateSvcStub(std::string("JavaVM::") + name, std::move(handler));
+        write_vm_slot(idx, cpu_.AllocateSvcStub(std::string("JavaVM::") + name, std::move(handler)));
     };
 
     // Default fallback for every slot so no jump to 0 ever occurs silently
     for (int i = 0; i < 236; ++i) {
-        env_vtable_[i] = cpu_.AllocateSvcStub("JNI::unimpl_" + std::to_string(i), [i](CpuContext& c) {
+        write_env_slot(i, cpu_.AllocateSvcStub("JNI::unimpl_" + std::to_string(i), [i](CpuContext& c) {
             std::fprintf(stderr, "[JNI FATAL] Unimplemented JNINativeInterface slot %d (LR=0x%llx)\n",
                          i, static_cast<unsigned long long>(c.GetLR()));
             c.SetX(0, 0);
-        });
+        }));
     }
     for (int i = 0; i < 8; ++i) {
-        vm_vtable_[i] = 0;
+        write_vm_slot(i, 0);
     }
 
     // ---- JNIInvokeInterface (JavaVM, slots 3..7) ----
     set_vm(3, "DestroyJavaVM", [](CpuContext& c) { c.SetW(0, kJniOk); });
     set_vm(4, "AttachCurrentThread", [this](CpuContext& c) {
-        auto* out_env = reinterpret_cast<uint64_t*>(static_cast<uintptr_t>(c.GetX(1)));
-        if (out_env) *out_env = jni_env_ptr_;
+        c.WritePtr(c.GetX(1), jni_env_ptr_);
         c.SetW(0, kJniOk);
     });
     set_vm(5, "DetachCurrentThread", [](CpuContext& c) { c.SetW(0, kJniOk); });
     set_vm(6, "GetEnv", [this](CpuContext& c) {
-        auto* out_env = reinterpret_cast<uint64_t*>(static_cast<uintptr_t>(c.GetX(1)));
-        if (out_env) *out_env = jni_env_ptr_;
+        c.WritePtr(c.GetX(1), jni_env_ptr_);
         c.SetW(0, kJniOk);
     });
     set_vm(7, "AttachCurrentThreadAsDaemon", [this](CpuContext& c) {
-        auto* out_env = reinterpret_cast<uint64_t*>(static_cast<uintptr_t>(c.GetX(1)));
-        if (out_env) *out_env = jni_env_ptr_;
+        c.WritePtr(c.GetX(1), jni_env_ptr_);
         c.SetW(0, kJniOk);
     });
 
@@ -913,10 +1069,12 @@ void FakeJvm::InitTables() {
                 std::lock_guard<std::mutex> lk(mtx_);
                 if (auto it = field_ids_.find(c.GetX(2)); it != field_ids_.end()) fname = it->second.name;
             }
+            auto a = c.Args(3);
             JniVal v{};
-            if (ft == 'F') { v.f32 = c.GetS(0); v.f64 = v.f32; }
-            else if (ft == 'D') { v.f64 = c.GetD(0); v.f32 = static_cast<float>(v.f64); }
-            else { v.u64 = c.GetX(3); }
+            if (ft == 'F') { v.f32 = a.NextF32(); v.f64 = v.f32; }
+            else if (ft == 'D') { v.f64 = a.NextF64(); v.f32 = static_cast<float>(v.f64); }
+            else if (ft == 'J') { v.u64 = a.NextU64(); }
+            else { v.u64 = a.NextPtr(); }
             SetInstanceField(c.GetX(1), fname, v);
         });
     }
@@ -956,10 +1114,12 @@ void FakeJvm::InitTables() {
                     fname = it->second.name;
                 }
             }
+            auto a = c.Args(3);
             JniVal v{};
-            if (ft == 'F') { v.f32 = c.GetS(0); v.f64 = v.f32; }
-            else if (ft == 'D') { v.f64 = c.GetD(0); v.f32 = static_cast<float>(v.f64); }
-            else { v.u64 = c.GetX(3); }
+            if (ft == 'F') { v.f32 = a.NextF32(); v.f64 = v.f32; }
+            else if (ft == 'D') { v.f64 = a.NextF64(); v.f32 = static_cast<float>(v.f64); }
+            else if (ft == 'J') { v.u64 = a.NextU64(); }
+            else { v.u64 = a.NextPtr(); }
             SetStaticField(cname, fname, v);
         });
     }
@@ -979,8 +1139,7 @@ void FakeJvm::InitTables() {
         auto* is_copy = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(c.GetX(2)));
         if (is_copy) *is_copy = 0;
         if (!o) { c.SetX(0, 0); return; }
-        if (o->utf16.empty()) o->utf16.push_back(0);
-        c.SetX(0, reinterpret_cast<uint64_t>(o->utf16.data()));
+        c.SetX(0, reinterpret_cast<uint64_t>(EnsureGuestUtf16(cpu_, *o)));
     });
     set_env(166, "ReleaseStringChars", [](CpuContext&) {});
     set_env(167, "NewStringUTF", [this](CpuContext& c) {
@@ -995,7 +1154,7 @@ void FakeJvm::InitTables() {
         auto o = GetJniObject(c.GetX(1));
         auto* is_copy = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(c.GetX(2)));
         if (is_copy) *is_copy = 0;
-        c.SetX(0, o ? reinterpret_cast<uint64_t>(o->utf8.c_str()) : 0);
+        c.SetX(0, o ? reinterpret_cast<uint64_t>(EnsureGuestUtf8(cpu_, *o)) : 0);
     });
     set_env(170, "ReleaseStringUTFChars", [](CpuContext&) {});
     set_env(220, "GetStringRegion", [this](CpuContext& c) {
@@ -1022,7 +1181,7 @@ void FakeJvm::InitTables() {
         auto o = GetJniObject(c.GetX(1));
         auto* is_copy = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(c.GetX(2)));
         if (is_copy) *is_copy = 0;
-        c.SetX(0, (o && !o->utf16.empty()) ? reinterpret_cast<uint64_t>(o->utf16.data()) : 0);
+        c.SetX(0, o ? reinterpret_cast<uint64_t>(EnsureGuestUtf16(cpu_, *o)) : 0);
     });
     set_env(225, "ReleaseStringCritical", [](CpuContext&) {});
 
@@ -1076,12 +1235,19 @@ void FakeJvm::InitTables() {
         set_env(183 + i, (std::string("Get") + kArrNames[i] + "ArrayElements").c_str(), [this](CpuContext& c) {
             auto o = GetJniObject(c.GetX(1));
             auto* is_copy = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(c.GetX(2)));
-            if (is_copy) *is_copy = 0;
+            if (is_copy) *is_copy = cpu_.IsArm32() ? 1 : 0;
             if (!o) { c.SetX(0, 0); return; }
-            if (o->bytes.empty()) o->bytes.reserve(8);
-            c.SetX(0, reinterpret_cast<uint64_t>(o->bytes.data()));
+            c.SetX(0, reinterpret_cast<uint64_t>(EnsureGuestBytes(cpu_, *o, true)));
         });
-        set_env(191 + i, (std::string("Release") + kArrNames[i] + "ArrayElements").c_str(), [](CpuContext&) {});
+        set_env(191 + i, (std::string("Release") + kArrNames[i] + "ArrayElements").c_str(), [this](CpuContext& c) {
+            if (!cpu_.IsArm32()) return;
+            auto o = GetJniObject(c.GetX(1));
+            const void* elems = reinterpret_cast<const void*>(static_cast<uintptr_t>(c.GetX(2)));
+            int mode = static_cast<int>(c.GetW(3));
+            if (o && elems && mode != 2 && !o->bytes.empty()) {
+                std::memcpy(o->bytes.data(), elems, o->bytes.size());
+            }
+        });
         set_env(199 + i, (std::string("Get") + kArrNames[i] + "ArrayRegion").c_str(), [this, es](CpuContext& c) {
             auto o = GetJniObject(c.GetX(1));
             size_t start = static_cast<size_t>(c.GetW(2));
@@ -1098,30 +1264,54 @@ void FakeJvm::InitTables() {
             const void* src = reinterpret_cast<const void*>(static_cast<uintptr_t>(c.GetX(4)));
             if (o && src && (start + len) * es <= o->bytes.size()) {
                 std::memcpy(o->bytes.data() + start * es, src, len * es);
+                if (o->guest_bytes && (start + len) * es <= o->guest_bytes_cap) {
+                    std::memcpy(static_cast<uint8_t*>(o->guest_bytes) + start * es, src, len * es);
+                }
             }
         });
     }
     set_env(222, "GetPrimitiveArrayCritical", [this](CpuContext& c) {
         auto o = GetJniObject(c.GetX(1));
         auto* is_copy = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(c.GetX(2)));
-        if (is_copy) *is_copy = 0;
-        c.SetX(0, o ? reinterpret_cast<uint64_t>(o->bytes.data()) : 0);
+        if (is_copy) *is_copy = cpu_.IsArm32() ? 1 : 0;
+        c.SetX(0, o ? reinterpret_cast<uint64_t>(EnsureGuestBytes(cpu_, *o, true)) : 0);
     });
-    set_env(223, "ReleasePrimitiveArrayCritical", [](CpuContext&) {});
+    set_env(223, "ReleasePrimitiveArrayCritical", [this](CpuContext& c) {
+        if (!cpu_.IsArm32()) return;
+        auto o = GetJniObject(c.GetX(1));
+        const void* elems = reinterpret_cast<const void*>(static_cast<uintptr_t>(c.GetX(2)));
+        int mode = static_cast<int>(c.GetW(3));
+        if (o && elems && mode != 2 && !o->bytes.empty()) {
+            std::memcpy(o->bytes.data(), elems, o->bytes.size());
+        }
+    });
 
     // ---- RegisterNatives / Monitors / GetJavaVM / DirectByteBuffer (215..219, 229..231) ----
     set_env(215, "RegisterNatives", [this](CpuContext& c) {
         auto cls = GetJniObject(c.GetX(1));
-        const auto* methods = reinterpret_cast<const GuestJniNativeMethod*>(static_cast<uintptr_t>(c.GetX(2)));
+        uint64_t methods_addr = c.GetX(2);
         int n = static_cast<int>(c.GetW(3));
-        if (cls && methods && n > 0) {
+        if (cls && methods_addr && n > 0) {
             std::lock_guard<std::mutex> lk(mtx_);
-            for (int i = 0; i < n; ++i) {
-                const char* mname = reinterpret_cast<const char*>(static_cast<uintptr_t>(methods[i].name_ptr));
-                const char* msig = reinterpret_cast<const char*>(static_cast<uintptr_t>(methods[i].sig_ptr));
-                if (mname && msig) {
-                    registered_natives_[cls->class_name + ":" + mname + ":" + msig] = methods[i].fn_ptr;
-                    registered_natives_[cls->class_name + ":" + mname] = methods[i].fn_ptr;
+            if (c.IsArm32()) {
+                const auto* methods = reinterpret_cast<const GuestJniNativeMethod32*>(static_cast<uintptr_t>(methods_addr));
+                for (int i = 0; i < n; ++i) {
+                    const char* mname = reinterpret_cast<const char*>(static_cast<uintptr_t>(methods[i].name_ptr));
+                    const char* msig = reinterpret_cast<const char*>(static_cast<uintptr_t>(methods[i].sig_ptr));
+                    if (mname && msig) {
+                        registered_natives_[cls->class_name + ":" + mname + ":" + msig] = methods[i].fn_ptr;
+                        registered_natives_[cls->class_name + ":" + mname] = methods[i].fn_ptr;
+                    }
+                }
+            } else {
+                const auto* methods = reinterpret_cast<const GuestJniNativeMethod*>(static_cast<uintptr_t>(methods_addr));
+                for (int i = 0; i < n; ++i) {
+                    const char* mname = reinterpret_cast<const char*>(static_cast<uintptr_t>(methods[i].name_ptr));
+                    const char* msig = reinterpret_cast<const char*>(static_cast<uintptr_t>(methods[i].sig_ptr));
+                    if (mname && msig) {
+                        registered_natives_[cls->class_name + ":" + mname + ":" + msig] = methods[i].fn_ptr;
+                        registered_natives_[cls->class_name + ":" + mname] = methods[i].fn_ptr;
+                    }
                 }
             }
         }
@@ -1131,25 +1321,25 @@ void FakeJvm::InitTables() {
     set_env(217, "MonitorEnter", [](CpuContext& c) { c.SetW(0, kJniOk); });
     set_env(218, "MonitorExit", [](CpuContext& c) { c.SetW(0, kJniOk); });
     set_env(219, "GetJavaVM", [this](CpuContext& c) {
-        auto* out_vm = reinterpret_cast<uint64_t*>(static_cast<uintptr_t>(c.GetX(1)));
-        if (out_vm) *out_vm = java_vm_ptr_;
+        c.WritePtr(c.GetX(1), java_vm_ptr_);
         c.SetW(0, kJniOk);
     });
     set_env(229, "NewDirectByteBuffer", [this](CpuContext& c) {
-        void* addr = reinterpret_cast<void*>(static_cast<uintptr_t>(c.GetX(1)));
-        size_t cap = static_cast<size_t>(c.GetX(2));
+        auto a = c.Args(1);
+        void* addr = reinterpret_cast<void*>(static_cast<uintptr_t>(a.NextPtr()));
+        size_t cap = static_cast<size_t>(a.NextU64());
         c.SetX(0, NewDirectByteBuffer(addr, cap, false));
     });
     set_env(230, "GetDirectBufferAddress", [this](CpuContext& c) {
         auto o = GetJniObject(c.GetX(1));
         if (!o || o->kind != JniObject::Kind::DirectBuffer) { c.SetX(0, 0); return; }
-        void* p = o->external_direct_ptr ? o->external_direct_ptr : static_cast<void*>(o->bytes.data());
+        void* p = o->external_direct_ptr ? o->external_direct_ptr : EnsureGuestBytes(cpu_, *o, false);
         c.SetX(0, reinterpret_cast<uint64_t>(p));
     });
     set_env(231, "GetDirectBufferCapacity", [this](CpuContext& c) {
         auto o = GetJniObject(c.GetX(1));
-        if (!o || o->kind != JniObject::Kind::DirectBuffer) { c.SetX(0, static_cast<uint64_t>(-1LL)); return; }
-        c.SetX(0, static_cast<uint64_t>(o->direct_capacity));
+        if (!o || o->kind != JniObject::Kind::DirectBuffer) { c.SetU64Ret(static_cast<uint64_t>(-1LL)); return; }
+        c.SetU64Ret(static_cast<uint64_t>(o->direct_capacity));
     });
 }
 

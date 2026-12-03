@@ -346,9 +346,13 @@ void PcInput::DispatchToGuest(CpuRuntime& cpu, ElfLoader& loader, FakeJvm& jvm, 
         cur[static_cast<size_t>(Rr3Axis::RTrigger)] = kb_throttle_;
         for (size_t i = 0; i < cur.size(); ++i) {
             if (std::fabs(cur[i] - kb_prev_axes[i]) > 1e-4f) {
-                cpu.CallGuestWithF32(fn_axis,
-                                     {env_ptr, cm_cls, static_cast<uint64_t>(kKeyboardDeviceId), static_cast<uint64_t>(i)},
-                                     {cur[i]});
+                cpu.CallGuestTyped(fn_axis, {
+                    GuestCallArg::Ptr(env_ptr),
+                    GuestCallArg::Ptr(cm_cls),
+                    GuestCallArg::I32(kKeyboardDeviceId),
+                    GuestCallArg::F32(cur[i]),
+                    GuestCallArg::I32(static_cast<int32_t>(i))
+                });
                 kb_prev_axes[i] = cur[i];
             }
         }
@@ -391,9 +395,13 @@ void PcInput::DispatchToGuest(CpuRuntime& cpu, ElfLoader& loader, FakeJvm& jvm, 
         if (fn_axis && cm_cls) {
             for (size_t i = 0; i < pad.axes.size(); ++i) {
                 if (std::fabs(pad.axes[i] - pad.prev_axes[i]) > 1e-4f) {
-                    cpu.CallGuestWithF32(fn_axis,
-                                         {env_ptr, cm_cls, static_cast<uint64_t>(pad.device_id), static_cast<uint64_t>(i)},
-                                         {pad.axes[i]});
+                    cpu.CallGuestTyped(fn_axis, {
+                        GuestCallArg::Ptr(env_ptr),
+                        GuestCallArg::Ptr(cm_cls),
+                        GuestCallArg::I32(pad.device_id),
+                        GuestCallArg::F32(pad.axes[i]),
+                        GuestCallArg::I32(static_cast<int32_t>(i))
+                    });
                     pad.prev_axes[i] = pad.axes[i];
                 }
             }
