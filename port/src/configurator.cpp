@@ -67,6 +67,7 @@ constexpr COLORREF kAltBlushCtrlHv = RGB(240, 194, 209); // #F0C2D1 control hove
 
 struct ThemePalette {
     bool alt = false;
+    bool winter = false;
     COLORREF caption = kColSidebar;
     COLORREF sidebar = kColSidebar;
     COLORREF bg = kColBg;
@@ -110,9 +111,14 @@ struct ThemePalette {
     BYTE divider_alpha = 18;
     BYTE border_hov_alpha = 40;
 
-    static ThemePalette Make(bool use_alt) {
+    static ThemePalette Make(const std::string& theme) {
         ThemePalette p;
-        if (!use_alt) return p;
+        if (theme == "winter") {
+            // Keep the standard dark palette; winter mode adds falling snow and music.
+            p.winter = true;
+            return p;
+        }
+        if (theme != "teto") return p;
         // Alternate pink/red theme: pink rail and titlebar, light blush background,
         // white cards, red accents, dark navy text, slate labels, magenta hover.
         p.alt = true;
@@ -259,9 +265,18 @@ enum class HitKind {
     DropVersion,
     ToggleVsync,
     ToggleMenuFps,
+    ToggleWinterTheme,
     ToggleVerbose,
     ToggleOnlineMode,
     ToggleDiscordRpc,
+    ControlsSubTab,
+    ToggleMouseScroll,
+    ToggleMouseSteer,
+    SliderMouseSens,
+    SliderDeadzone,
+    SliderGamepadSens,
+    ToggleRumble,
+    SliderRumbleStrength,
     KeyBind,
     BtnResetKeys,
     BtnNewVersion,
@@ -1670,6 +1685,7 @@ public:
     GameDataStatus data_status;
 
     int active_tab = 0; // 0=Display, 1=Graphics, 2=Controls, 3=Files & saves, 4=About
+    int controls_subtab = 0; // 0=Keyboard, 1=Mouse & Gamepad
     int res_idx = 0;
     int fps_idx = 0;
     int scale_idx = 1;
@@ -1682,6 +1698,7 @@ public:
     int hover_index = -1;
     HitKind pressed_kind = HitKind::None;
     int pressed_index = -1;
+    HitKind dragging_slider = HitKind::None;
     std::vector<HitZone> hit_zones;
 
     std::wstring status_toast;
@@ -1698,15 +1715,35 @@ public:
     SpringState sp_quality;
     SpringState sp_vsync;
     SpringState sp_menu_fps;
+    SpringState sp_winter;
     SpringState sp_verbose;
     SpringState sp_online_mode;
     SpringState sp_discord_rpc;
+    SpringState sp_ctrl_subtab;
+    SpringState sp_mouse_scroll;
+    SpringState sp_mouse_steer;
+    SpringState sp_rumble;
     SpringState sp_auto_update;
     SpringState sp_press;
     SpringState sp_mascot_bounce;
     bool anim_timer_on = false;
     LARGE_INTEGER qpc_freq{};
     LARGE_INTEGER qpc_last{};
+
+    struct Snowflake {
+        float x = 0.0f;
+        float y = 0.0f;
+        float radius = 2.0f;
+        float vy = 30.0f;
+        float drift_amp = 10.0f;
+        float drift_freq = 1.0f;
+        float phase = 0.0f;
+        BYTE alpha = 220;
+    };
+    std::vector<Snowflake> snowflakes;
+    float snow_time = 0.0f;
+    bool winter_music_playing = false;
+    std::wstring winter_bgm_temp_path;
 
     // Background update state
     ReleaseInfo latest_release;
@@ -1738,10 +1775,183 @@ public:
     int S(int px) const { return MulDiv(px, static_cast<int>(dpi), 96); }
     float Sf(float px) const { return px * static_cast<float>(dpi) / 96.0f; }
     bool IsAltTheme() const { return pal.alt; }
+    bool IsWinterTheme() const { return pal.winter; }
     int BaseHeight() const { return IsAltTheme() ? kAltBaseH : kBaseH; }
 
+    void InitSnowflakes() {
+        if (!snowflakes.empty()) return;
+        constexpr int kFlakeCount = 68;
+        snowflakes.reserve(kFlakeCount);
+        uint32_t rng = 0x51A7F00Du;
+        auto next_f = [&]() -> float {
+            rng = rng * 1664525u + 1013904223u;
+            return static_cast<float>((rng >> 8) & 0xFFFFFFu) / 16777216.0f;
+        };
+        for (int i = 0; i < kFlakeCount; ++i) {
+            Snowflake f;
+            f.x = next_f() * static_cast<float>(kBaseW);
+            f.y = next_f() * static_cast<float>(kBaseH);
+            const float depth = next_f(); // 0 = far/small, 1 = near/large
+            f.radius = 0.85f + depth * 1.2f;
+            f.vy = 18.0f + depth * 40.0f;
+            f.drift_amp = 6.0f + next_f() * 14.0f;
+            f.drift_freq = 0.7f + next_f() * 1.1f;
+            f.phase = next_f() * 6.283185f;
+            f.alpha = static_cast<BYTE>(135 + static_cast<int>(depth * 115.0f));
+            snowflakes.push_back(f);
+        }
+    }
+
+    void StepSnowflakes(float dt) {
+        if (!IsWinterTheme() || reduced_motion) return;
+        InitSnowflakes();
+        snow_time += dt;
+        const float max_w = static_cast<float>(kBaseW);
+        const float max_h = static_cast<float>(BaseHeight());
+        for (size_t i = 0; i < snowflakes.size(); ++i) {
+            auto& f = snowflakes[i];
+            f.y += f.vy * dt;
+            f.x += std::sin(snow_time * f.drift_freq + f.phase) * f.drift_amp * dt;
+            if (f.y > max_h - 6.0f) {
+                f.y = -4.0f - static_cast<float>(i % 7) * 2.0f;
+                f.x = std::fmod(f.x + 137.5f + static_cast<float>(i) * 19.3f, max_w);
+            }
+            if (f.x < -10.0f) f.x += max_w + 20.0f;
+            if (f.x > max_w + 10.0f) f.x -= max_w + 20.0f;
+        }
+    }
+
+    void PaintSnowpile(Gdiplus::Graphics& g, int cw, int ch) const {
+        if (!IsWinterTheme()) return;
+        const float fw = static_cast<float>(cw);
+        const float fh = static_cast<float>(ch);
+        constexpr int kSteps = 240;
+
+        struct Dip { float center; float width; float depth; };
+        static constexpr Dip kDips[] = {
+            {0.110f, 0.013f, 1.5f},
+            {0.178f, 0.012f, 1.2f},
+            {0.268f, 0.018f, 2.9f},
+            {0.365f, 0.015f, 1.7f},
+            {0.505f, 0.027f, 3.1f},
+            {0.595f, 0.013f, 4.5f},
+            {0.654f, 0.010f, 1.6f},
+            {0.760f, 0.019f, 1.3f},
+            {0.860f, 0.017f, 2.7f},
+            {0.924f, 0.015f, 4.1f},
+        };
+
+        const float max_h = 8.8f;
+        std::vector<Gdiplus::PointF> pts;
+        pts.reserve(kSteps + 3);
+        for (int i = 0; i <= kSteps; ++i) {
+            const float u = static_cast<float>(i) / static_cast<float>(kSteps);
+            const float edge_l = std::clamp(u / 0.055f, 0.0f, 1.0f);
+            const float edge_r = std::clamp((1.0f - u) / 0.055f, 0.0f, 1.0f);
+            const float end_taper = std::sin(edge_l * 1.5707963f) * std::sin(edge_r * 1.5707963f);
+
+            float h = max_h + std::sin(u * 17.0f + 0.6f) * 0.45f + std::sin(u * 39.0f + 2.1f) * 0.25f;
+            for (const auto& d : kDips) {
+                const float dx = (u - d.center) / d.width;
+                if (std::fabs(dx) < 2.8f) {
+                    h -= d.depth * std::exp(-dx * dx * 1.7f);
+                }
+            }
+            const float mound = std::max(0.0f, h * end_taper);
+            pts.emplace_back(u * fw, fh - Sf(mound));
+        }
+        pts.emplace_back(fw, fh + 2.0f);
+        pts.emplace_back(0.0f, fh + 2.0f);
+
+        Gdiplus::LinearGradientBrush br(
+            Gdiplus::PointF(0.0f, fh - Sf(max_h + 1.0f)),
+            Gdiplus::PointF(0.0f, fh + 1.0f),
+            Gdiplus::Color(255, 253, 254, 255),
+            Gdiplus::Color(255, 224, 236, 248));
+        g.FillPolygon(&br, pts.data(), static_cast<INT>(pts.size()));
+    }
+
+    void PaintSnowflakes(Gdiplus::Graphics& g) const {
+        if (!IsWinterTheme() || snowflakes.empty()) return;
+        const float max_h = static_cast<float>(BaseHeight());
+        for (const auto& f : snowflakes) {
+            if (f.y <= 0.0f) continue;
+            const float top_fade = std::clamp(f.y / 72.0f, 0.0f, 1.0f);
+            const float bot_fade = std::clamp((max_h - 6.0f - f.y) / 22.0f, 0.0f, 1.0f);
+            const BYTE a = static_cast<BYTE>(static_cast<float>(f.alpha) * top_fade * bot_fade);
+            if (a < 2) continue;
+            const float cx = Sf(f.x);
+            const float cy = Sf(f.y);
+            const float r = Sf(f.radius);
+            Gdiplus::SolidBrush drop(Gdiplus::Color(a, 255, 255, 255));
+            g.FillEllipse(&drop, cx - r, cy - r, r * 2.0f, r * 2.0f);
+        }
+    }
+
+    void StartWinterMusic() {
+        if (winter_music_playing || !screenshot_out.empty() || !update_popup_screenshot.empty()) return;
+        HRSRC res = FindResourceW(hinst, MAKEINTRESOURCEW(IDR_WINTER_BGM), RT_RCDATA);
+        if (!res) return;
+        const DWORD sz = SizeofResource(hinst, res);
+        HGLOBAL hres = LoadResource(hinst, res);
+        if (!hres || sz == 0) return;
+        const void* bytes = LockResource(hres);
+        if (!bytes) return;
+
+        if (winter_bgm_temp_path.empty()) {
+            wchar_t tmp_dir[MAX_PATH]{};
+            if (GetTempPathW(MAX_PATH, tmp_dir) == 0) return;
+            winter_bgm_temp_path = std::wstring(tmp_dir) + L"rr3_winter_bgm_" +
+                                   std::to_wstring(GetCurrentProcessId()) + L".mp3";
+            HANDLE hf = CreateFileW(winter_bgm_temp_path.c_str(), GENERIC_WRITE, 0, nullptr,
+                                    CREATE_ALWAYS, FILE_ATTRIBUTE_TEMPORARY, nullptr);
+            if (hf == INVALID_HANDLE_VALUE) {
+                winter_bgm_temp_path.clear();
+                return;
+            }
+            DWORD written = 0;
+            BOOL ok = WriteFile(hf, bytes, sz, &written, nullptr);
+            CloseHandle(hf);
+            if (!ok || written != sz) {
+                DeleteFileW(winter_bgm_temp_path.c_str());
+                winter_bgm_temp_path.clear();
+                return;
+            }
+        }
+
+        mciSendStringW(L"close rr3_winter", nullptr, 0, nullptr);
+        std::wstring open_cmd = L"open \"" + winter_bgm_temp_path + L"\" type mpegvideo alias rr3_winter";
+        if (mciSendStringW(open_cmd.c_str(), nullptr, 0, nullptr) == 0) {
+            mciSendStringW(L"setaudio rr3_winter volume to 450", nullptr, 0, nullptr);
+            mciSendStringW(L"play rr3_winter repeat", nullptr, 0, nullptr);
+            winter_music_playing = true;
+        }
+    }
+
+    void StopWinterMusic(bool delete_temp) {
+        if (winter_music_playing) {
+            mciSendStringW(L"stop rr3_winter", nullptr, 0, nullptr);
+            mciSendStringW(L"close rr3_winter", nullptr, 0, nullptr);
+            winter_music_playing = false;
+        }
+        if (delete_temp && !winter_bgm_temp_path.empty()) {
+            DeleteFileW(winter_bgm_temp_path.c_str());
+            winter_bgm_temp_path.clear();
+        }
+    }
+
+    void SyncWinterMusic() {
+        if (IsWinterTheme()) StartWinterMusic();
+        else StopWinterMusic(false);
+    }
+
     void ApplyThemeChrome(bool resize_window) {
-        pal = ThemePalette::Make(cfg.ui_theme == "teto");
+        pal = ThemePalette::Make(cfg.ui_theme);
+        sp_winter.target = IsWinterTheme() ? 1.0f : 0.0f;
+        if (IsWinterTheme()) {
+            InitSnowflakes();
+        }
+        SyncWinterMusic();
         if (h_br_input) {
             DeleteObject(h_br_input);
             h_br_input = nullptr;
@@ -1752,7 +1962,7 @@ public:
             DwmSetWindowAttribute(hwnd, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, &dark, sizeof(dark));
             COLORREF caption_col = pal.caption;
             DwmSetWindowAttribute(hwnd, 35 /* DWMWA_CAPTION_COLOR */, &caption_col, sizeof(caption_col));
-            COLORREF caption_txt = pal.alt ? kAltNavy : kColText;
+            COLORREF caption_txt = pal.alt ? kAltNavy : pal.text;
             DwmSetWindowAttribute(hwnd, 36 /* DWMWA_TEXT_COLOR */, &caption_txt, sizeof(caption_txt));
             if (resize_window) {
                 DWORD style = static_cast<DWORD>(GetWindowLongPtrW(hwnd, GWL_STYLE));
@@ -1768,6 +1978,7 @@ public:
                 int ny = std::clamp<int>(cur.top, work.top, std::max<int>(work.top, work.bottom - nh));
                 SetWindowPos(hwnd, nullptr, nx, ny, nw, nh, SWP_NOZORDER | SWP_NOACTIVATE);
             }
+            if (IsWinterTheme()) StartAnimTimer();
             RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
         }
     }
@@ -1791,9 +2002,14 @@ public:
         sp_quality.Snap(static_cast<float>(static_cast<int>(cfg.quality_preset)));
         sp_vsync.Snap(cfg.vsync ? 1.0f : 0.0f);
         sp_menu_fps.Snap(cfg.unlock_menu_fps ? 1.0f : 0.0f);
+        sp_winter.Snap(cfg.ui_theme == "winter" ? 1.0f : 0.0f);
         sp_verbose.Snap(cfg.verbose_logs ? 1.0f : 0.0f);
         sp_online_mode.Snap(cfg.online_mode ? 1.0f : 0.0f);
         sp_discord_rpc.Snap(cfg.discord_rpc ? 1.0f : 0.0f);
+        sp_ctrl_subtab.Snap(static_cast<float>(controls_subtab));
+        sp_mouse_scroll.Snap(cfg.mouse_wheel_scroll ? 1.0f : 0.0f);
+        sp_mouse_steer.Snap(cfg.mouse_steering ? 1.0f : 0.0f);
+        sp_rumble.Snap(cfg.gamepad_rumble ? 1.0f : 0.0f);
         sp_auto_update.Snap(cfg.auto_install_updates ? 1.0f : 0.0f);
         sp_press.Snap(1.0f);
         sp_mascot_bounce.Snap(1.0f);
@@ -1812,12 +2028,21 @@ public:
         moving |= sp_quality.Step(dt, 0.22f);
         moving |= sp_vsync.Step(dt, 0.18f);
         moving |= sp_menu_fps.Step(dt, 0.18f);
+        moving |= sp_winter.Step(dt, 0.18f);
         moving |= sp_verbose.Step(dt, 0.18f);
         moving |= sp_online_mode.Step(dt, 0.18f);
         moving |= sp_discord_rpc.Step(dt, 0.18f);
+        moving |= sp_ctrl_subtab.Step(dt, 0.22f);
+        moving |= sp_mouse_scroll.Step(dt, 0.18f);
+        moving |= sp_mouse_steer.Step(dt, 0.18f);
+        moving |= sp_rumble.Step(dt, 0.18f);
         moving |= sp_auto_update.Step(dt, 0.18f);
         moving |= sp_press.Step(dt, 0.14f);
         moving |= sp_mascot_bounce.Step(dt, 0.18f);
+        if (IsWinterTheme() && !reduced_motion) {
+            StepSnowflakes(dt);
+            moving = true;
+        }
 
         InvalidateRect(hwnd, nullptr, FALSE);
         if (!moving && anim_timer_on) {
@@ -1909,9 +2134,9 @@ public:
         ed_custom_w = mk_edit(IDC_EDIT_CUSTOM_W, 608, 138, 52, 18, h_mono_font, ES_NUMBER | ES_CENTER);
         ed_custom_h = mk_edit(IDC_EDIT_CUSTOM_H, 682, 138, 52, 18, h_mono_font, ES_NUMBER | ES_CENTER);
 
-        // Tab 2 steering rates (compact 46px card at y=88..134)
-        ed_ramp   = mk_edit(IDC_EDIT_RAMP,   440, 102, 50, 18, h_mono_font, ES_CENTER);
-        ed_return = mk_edit(IDC_EDIT_RETURN, 700, 102, 50, 18, h_mono_font, ES_CENTER);
+        // Tab 2 steering rates (compact 44px card at y=92..136)
+        ed_ramp   = mk_edit(IDC_EDIT_RAMP,   440, 105, 50, 18, h_mono_font, ES_CENTER);
+        ed_return = mk_edit(IDC_EDIT_RETURN, 700, 105, 50, 18, h_mono_font, ES_CENTER);
 
         // Tab 3 game paths (Group 1 rows 1 & 2 at y=140..190 and y=190..240)
         ed_apk  = mk_edit(IDC_EDIT_APK,  358, 156, 232, 18, h_ui_font);
@@ -2088,8 +2313,8 @@ public:
         auto show = [](HWND h, bool v) { ShowWindow(h, v ? SW_SHOW : SW_HIDE); };
         show(ed_custom_w, active_tab == 0 && IsCustomRes());
         show(ed_custom_h, active_tab == 0 && IsCustomRes());
-        show(ed_ramp,     active_tab == 2);
-        show(ed_return,   active_tab == 2);
+        show(ed_ramp,     active_tab == 2 && controls_subtab == 0);
+        show(ed_return,   active_tab == 2 && controls_subtab == 0);
         show(ed_apk,      active_tab == 3);
         show(ed_data,     active_tab == 3);
         listening_key_slot = -1;
@@ -2325,6 +2550,84 @@ public:
         float kx = fx + pad + (fw - pad * 2.0f - d) * std::clamp(t, 0.0f, 1.0f);
         Gdiplus::SolidBrush knob(ToGdip(pal.toggle_knob));
         g.FillEllipse(&knob, kx, fy + pad, d, d);
+    }
+
+    static bool IsSliderKind(HitKind k) {
+        return k == HitKind::SliderMouseSens || k == HitKind::SliderDeadzone ||
+               k == HitKind::SliderGamepadSens || k == HitKind::SliderRumbleStrength;
+    }
+
+    void ApplySliderAtX(HitKind k, int mx) {
+        RECT rc = FindZoneRect(k, 0);
+        if (rc.right <= rc.left) return;
+        const int pad = S(6);
+        const float span = static_cast<float>(std::max<int>(1, (rc.right - rc.left) - pad * 2));
+        const float t = std::clamp(static_cast<float>(mx - rc.left - pad) / span, 0.0f, 1.0f);
+        switch (k) {
+            case HitKind::SliderMouseSens: {
+                float v = 0.2f + t * (3.0f - 0.2f);
+                cfg.mouse_steer_sensitivity = std::clamp(std::round(v * 20.0f) / 20.0f, 0.2f, 3.0f);
+                break;
+            }
+            case HitKind::SliderDeadzone: {
+                float v = t * 0.40f;
+                cfg.gamepad_deadzone = std::clamp(std::round(v * 100.0f) / 100.0f, 0.0f, 0.40f);
+                break;
+            }
+            case HitKind::SliderGamepadSens: {
+                float v = 0.5f + t * (2.5f - 0.5f);
+                cfg.gamepad_sensitivity = std::clamp(std::round(v * 20.0f) / 20.0f, 0.5f, 2.5f);
+                break;
+            }
+            case HitKind::SliderRumbleStrength: {
+                cfg.gamepad_rumble_strength = std::clamp(std::round(t * 20.0f) / 20.0f, 0.0f, 1.0f);
+                break;
+            }
+            default:
+                return;
+        }
+        dirty = true;
+        SetToast(L"Unsaved changes");
+        InvalidateRect(hwnd, nullptr, FALSE);
+    }
+
+    void DrawSlider(Gdiplus::Graphics& g, const Gdiplus::Font& f_mono,
+                    int x, int y, int w, int h, float norm, const wchar_t* value_txt,
+                    HitKind kind, bool muted = false) {
+        const int val_w = 52;
+        const int track_w = std::max(40, w - val_w - 10);
+        AddZone(x - 6, y, track_w + 12, h, kind, 0);
+
+        const float tx = Sf(static_cast<float>(x));
+        const float tw = Sf(static_cast<float>(track_w));
+        const float cy = Sf(static_cast<float>(y) + static_cast<float>(h) * 0.5f);
+        const float th = Sf(4.0f);
+        const float t = std::clamp(norm, 0.0f, 1.0f);
+
+        Gdiplus::SolidBrush track_bg(ToGdip(pal.toggle_off));
+        FillRoundRect(g, tx, cy - th * 0.5f, tw, th, th * 0.5f, track_bg);
+
+        const float fill_w = std::max(th, tw * t);
+        COLORREF fill_col = muted ? pal.muted : pal.accent;
+        Gdiplus::SolidBrush track_fill(ToGdip(fill_col, muted ? 140 : 255));
+        FillRoundRect(g, tx, cy - th * 0.5f, fill_w, th, th * 0.5f, track_fill);
+
+        const bool active = (dragging_slider == kind) || IsHovered(kind, 0);
+        const float kd = Sf(active ? 15.0f : 13.0f);
+        const float kx = tx + tw * t - kd * 0.5f;
+        Gdiplus::SolidBrush knob(ToGdip(pal.toggle_knob, muted ? 175 : 255));
+        Gdiplus::Pen knob_bd(ToGdip(pal.alt ? kAltCrimson : pal.border_col, pal.alt ? 180 : 60), 1.0f);
+        g.FillEllipse(&knob, kx, cy - kd * 0.5f, kd, kd);
+        g.DrawEllipse(&knob_bd, kx, cy - kd * 0.5f, kd, kd);
+
+        Gdiplus::SolidBrush vbr(ToGdip(muted ? pal.muted : pal.ctrl_text));
+        Gdiplus::StringFormat sf_r;
+        sf_r.SetAlignment(Gdiplus::StringAlignmentFar);
+        sf_r.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+        g.DrawString(value_txt, -1, &f_mono,
+                     Gdiplus::RectF(Sf(static_cast<float>(x + track_w + 8)), Sf(static_cast<float>(y)),
+                                    Sf(static_cast<float>(val_w)), Sf(static_cast<float>(h))),
+                     &sf_r, &vbr);
     }
 
     void DrawGroupedContainer(Gdiplus::Graphics& g, int x, int y, int w, int h,
@@ -2569,11 +2872,16 @@ public:
             draw_txt(kContentX + 16, 318, 280, 18, L"Lift the 30 FPS cap in menus", f_sub, br_card_sub);
             DrawToggleSwitch(g, kContentX + kContentW - 60, 306, sp_menu_fps.val, HitKind::ToggleMenuFps);
 
+            // Group 3: Appearance (y=360..412)
+            DrawGroupedContainer(g, kContentX, 360, kContentW, 52);
+            draw_txt(kContentX + 16, 360, 240, 52, L"Winter theme", pal.alt ? f_body_semi : f_body, br_card_txt);
+            DrawToggleSwitch(g, kContentX + kContentW - 60, 374, sp_winter.val, HitKind::ToggleWinterTheme);
+
             // In-game shortcut hints
-            DrawMiniKeycap(g, f_mono, kContentX, 368, 34, L"F10");
-            draw_txt(kContentX + 42, 368, 148, 22, L"Switch window mode", f_sub, pal.alt ? br_text : br_mut);
-            DrawMiniKeycap(g, f_mono, kContentX + 206, 368, 34, L"F11");
-            draw_txt(kContentX + 248, 368, 160, 22, L"Toggle fullscreen", f_sub, pal.alt ? br_text : br_mut);
+            DrawMiniKeycap(g, f_mono, kContentX, 432, 34, L"F10");
+            draw_txt(kContentX + 42, 432, 148, 22, L"Switch window mode", f_sub, pal.alt ? br_text : br_mut);
+            DrawMiniKeycap(g, f_mono, kContentX + 206, 432, 34, L"F11");
+            draw_txt(kContentX + 248, 432, 160, 22, L"Toggle fullscreen", f_sub, pal.alt ? br_text : br_mut);
         } else if (active_tab == 1) {
             // Group 1: Rendering (3 rows x 52px = 156px, y=68..224)
             DrawGroupedContainer(g, kContentX, 68, kContentW, 156, {120, 172});
@@ -2601,61 +2909,114 @@ public:
             draw_txt(kContentX + 16, 382, 430, 18, L"Show what you're playing on your Discord profile", f_sub, br_card_sub);
             DrawToggleSwitch(g, kContentX + kContentW - 60, 370, sp_discord_rpc.val, HitKind::ToggleDiscordRpc);
         } else if (active_tab == 2) {
-            // Section: Keyboard
-            draw_txt(kContentX, 58, 200, 20, L"Keyboard", f_sub_semi, pal.alt ? br_text : br_sec);
-            DrawButton(g, f_sub, kContentX + kContentW - 92, 54, 92, 26, L"Reset keys", HitKind::BtnResetKeys);
+            // Controls sub-tab switcher + Reset button (y=54..84)
+            DrawSegmented(g, f_sub_semi, kContentX, 54, 256, 30,
+                          {L"Keyboard", L"Mouse & Gamepad"},
+                          controls_subtab, sp_ctrl_subtab.val, HitKind::ControlsSubTab);
+            DrawButton(g, f_sub, kContentX + kContentW - 104, 55, 104, 28,
+                       controls_subtab == 0 ? L"Reset keys" : L"Reset defaults", HitKind::BtnResetKeys);
 
-            // Steering tuning row (y=88..134)
-            DrawGroupedContainer(g, kContentX, 88, kContentW, 46);
-            draw_txt(kContentX + 16, 88, 168, 46, L"Steering speed", pal.alt ? f_body_semi : f_body, br_card_txt);
-            DrawInputShell(g, 434, 96, 62, 30);
-            draw_txt(kContentX + 276, 88, 168, 46, L"Steering return", pal.alt ? f_body_semi : f_body, br_card_txt);
-            DrawInputShell(g, 694, 96, 62, 30);
+            if (controls_subtab == 0) {
+                // Steering tuning row (y=92..136)
+                DrawGroupedContainer(g, kContentX, 92, kContentW, 44);
+                draw_txt(kContentX + 16, 92, 168, 44, L"Steering speed", pal.alt ? f_body_semi : f_body, br_card_txt);
+                DrawInputShell(g, 434, 99, 62, 30);
+                draw_txt(kContentX + 276, 92, 168, 44, L"Steering return", pal.alt ? f_body_semi : f_body, br_card_txt);
+                DrawInputShell(g, 694, 99, 62, 30);
 
-            // Keybind table: Action | Primary | Secondary (y=144..404: 28px header + 7 rows x 33px)
-            std::vector<int> key_divs = {172, 205, 238, 271, 304, 337, 370};
-            DrawGroupedContainer(g, kContentX, 144, kContentW, 260, key_divs);
-            Gdiplus::StringFormat sf_center;
-            sf_center.SetAlignment(Gdiplus::StringAlignmentCenter);
-            sf_center.SetLineAlignment(Gdiplus::StringAlignmentCenter);
-            draw_txt(kContentX + 16,  144, 136, 28, L"Action",    f_sub_semi, br_card_sub);
-            draw_txt(kContentX + 164, 144, 166, 28, L"Primary",   f_sub_semi, br_card_sub, &sf_center);
-            draw_txt(kContentX + 344, 144, 166, 28, L"Secondary", f_sub_semi, br_card_sub, &sf_center);
+                // Keybind table: Action | Primary | Secondary (y=146..406: 28px header + 7 rows x 33px)
+                std::vector<int> key_divs = {174, 207, 240, 273, 306, 339, 372};
+                DrawGroupedContainer(g, kContentX, 146, kContentW, 260, key_divs);
+                Gdiplus::StringFormat sf_center;
+                sf_center.SetAlignment(Gdiplus::StringAlignmentCenter);
+                sf_center.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+                draw_txt(kContentX + 16,  146, 136, 28, L"Action",    f_sub_semi, br_card_sub);
+                draw_txt(kContentX + 164, 146, 166, 28, L"Primary",   f_sub_semi, br_card_sub, &sf_center);
+                draw_txt(kContentX + 344, 146, 166, 28, L"Secondary", f_sub_semi, br_card_sub, &sf_center);
 
-            for (int r = 0; r < static_cast<int>(std::size(kKeyActions)); ++r) {
-                int ry = 172 + r * 33;
-                draw_txt(kContentX + 16, ry, 136, 33, kKeyActions[r].label, pal.alt ? f_body_semi : f_body, br_card_txt);
+                for (int r = 0; r < static_cast<int>(std::size(kKeyActions)); ++r) {
+                    int ry = 174 + r * 33;
+                    draw_txt(kContentX + 16, ry, 136, 33, kKeyActions[r].label, pal.alt ? f_body_semi : f_body, br_card_txt);
 
-                const int pri_slot = r * 2;
-                const bool pri_wait = (listening_key_slot == pri_slot);
-                const std::string& pri_val = cfg.*(kKeyActions[r].primary);
-                std::wstring pri_txt = pri_wait ? L"Press key..." : (pri_val.empty() ? L"-" : Utf8ToWide(pri_val));
-                DrawKeycapButton(g, f_mono_semi, kContentX + 164, ry + 4, 166, 25,
-                                 pri_txt.c_str(), HitKind::KeyBind, pri_slot, pri_wait, !pri_wait && pri_val.empty());
+                    const int pri_slot = r * 2;
+                    const bool pri_wait = (listening_key_slot == pri_slot);
+                    const std::string& pri_val = cfg.*(kKeyActions[r].primary);
+                    std::wstring pri_txt = pri_wait ? L"Press key..." : (pri_val.empty() ? L"-" : Utf8ToWide(pri_val));
+                    DrawKeycapButton(g, f_mono_semi, kContentX + 164, ry + 4, 166, 25,
+                                     pri_txt.c_str(), HitKind::KeyBind, pri_slot, pri_wait, !pri_wait && pri_val.empty());
 
-                const int sec_slot = r * 2 + 1;
-                const bool sec_wait = (listening_key_slot == sec_slot);
-                const std::string& sec_val = cfg.*(kKeyActions[r].secondary);
-                std::wstring sec_txt = sec_wait ? L"Press key / Del" : (sec_val.empty() ? L"-" : Utf8ToWide(sec_val));
-                DrawKeycapButton(g, f_mono_semi, kContentX + 344, ry + 4, 166, 25,
-                                 sec_txt.c_str(), HitKind::KeyBind, sec_slot, sec_wait, !sec_wait && sec_val.empty());
+                    const int sec_slot = r * 2 + 1;
+                    const bool sec_wait = (listening_key_slot == sec_slot);
+                    const std::string& sec_val = cfg.*(kKeyActions[r].secondary);
+                    std::wstring sec_txt = sec_wait ? L"Press key / Del" : (sec_val.empty() ? L"-" : Utf8ToWide(sec_val));
+                    DrawKeycapButton(g, f_mono_semi, kContentX + 344, ry + 4, 166, 25,
+                                     sec_txt.c_str(), HitKind::KeyBind, sec_slot, sec_wait, !sec_wait && sec_val.empty());
+                }
+
+                // Gamepad layout quick reference (y=416..534)
+                draw_txt(kContentX, 416, 140, 18, L"Gamepad", f_sub_semi, pal.alt ? br_text : br_sec);
+                draw_txt(kContentX + 180, 416, kContentW - 180, 18, L"Xbox · PlayStation · Switch Pro", f_sub, pal.alt ? br_sec : br_mut, &sf_right);
+
+                DrawGroupedContainer(g, kContentX, 438, kContentW, 96, {470, 502});
+                auto draw_pad_cell = [&](int x, int y, const wchar_t* act, const wchar_t* bind) {
+                    draw_txt(x, y, 76, 32, act, f_sub_semi, br_card_sub);
+                    draw_txt(x + 76, y, 174, 32, bind, f_sub, br_card_txt);
+                };
+                draw_pad_cell(kContentX + 16,  438, L"Throttle",  L"A / Cross, RT / R2");
+                draw_pad_cell(kContentX + 276, 438, L"Camera",    L"LB / L1, Y / Triangle");
+                draw_pad_cell(kContentX + 16,  470, L"Brake",     L"X / Square, LT / L2");
+                draw_pad_cell(kContentX + 276, 470, L"Look back", L"RB / R1, B / Circle");
+                draw_pad_cell(kContentX + 16,  502, L"Steer",     L"Left stick, D-Pad");
+                draw_pad_cell(kContentX + 276, 502, L"Pause",     L"Menu / Options");
+            } else {
+                // Sub-tab 1: Mouse & Gamepad tuning
+                draw_txt(kContentX, 94, 140, 18, L"Mouse", f_sub_semi, pal.alt ? br_text : br_sec);
+                DrawGroupedContainer(g, kContentX, 116, kContentW, 152, {168, 220});
+
+                draw_txt(kContentX + 16, 123, 300, 20, L"Scroll wheel", pal.alt ? f_body_semi : f_body, br_card_txt);
+                draw_txt(kContentX + 16, 143, 380, 18, L"Use the mouse wheel to scroll menus and the garage", f_sub, br_card_sub);
+                DrawToggleSwitch(g, kContentX + kContentW - 60, 130, sp_mouse_scroll.val, HitKind::ToggleMouseScroll);
+
+                draw_txt(kContentX + 16, 175, 300, 20, L"Mouse steering", pal.alt ? f_body_semi : f_body, br_card_txt);
+                draw_txt(kContentX + 16, 195, 390, 18, L"Press M or middle-click in a race to steer with your mouse", f_sub, br_card_sub);
+                DrawToggleSwitch(g, kContentX + kContentW - 60, 182, sp_mouse_steer.val, HitKind::ToggleMouseSteer);
+
+                wchar_t val_buf[32]{};
+                swprintf_s(val_buf, L"%.2fx", cfg.mouse_steer_sensitivity);
+                draw_txt(kContentX + 16, 220, 200, 48, L"Mouse sensitivity", pal.alt ? f_body_semi : f_body,
+                         cfg.mouse_steering ? br_card_txt : br_card_sub);
+                DrawSlider(g, f_mono, kContentX + 240, 220, kContentW - 256, 48,
+                           (cfg.mouse_steer_sensitivity - 0.2f) / (3.0f - 0.2f),
+                           val_buf, HitKind::SliderMouseSens, !cfg.mouse_steering);
+
+                draw_txt(kContentX, 280, 140, 18, L"Gamepad", f_sub_semi, pal.alt ? br_text : br_sec);
+                draw_txt(kContentX + 180, 280, kContentW - 180, 18, L"Xbox · PlayStation · Switch Pro", f_sub, pal.alt ? br_sec : br_mut, &sf_right);
+                DrawGroupedContainer(g, kContentX, 302, kContentW, 198, {350, 398, 450});
+
+                swprintf_s(val_buf, L"%d%%", static_cast<int>(std::lround(cfg.gamepad_deadzone * 100.0f)));
+                draw_txt(kContentX + 16, 302, 200, 48, L"Stick deadzone", pal.alt ? f_body_semi : f_body, br_card_txt);
+                DrawSlider(g, f_mono, kContentX + 240, 302, kContentW - 256, 48,
+                           cfg.gamepad_deadzone / 0.40f, val_buf, HitKind::SliderDeadzone, false);
+
+                swprintf_s(val_buf, L"%d%%", static_cast<int>(std::lround(cfg.gamepad_sensitivity * 100.0f)));
+                draw_txt(kContentX + 16, 350, 200, 48, L"Stick sensitivity", pal.alt ? f_body_semi : f_body, br_card_txt);
+                DrawSlider(g, f_mono, kContentX + 240, 350, kContentW - 256, 48,
+                           (cfg.gamepad_sensitivity - 0.5f) / (2.5f - 0.5f), val_buf, HitKind::SliderGamepadSens, false);
+
+                draw_txt(kContentX + 16, 405, 300, 20, L"Controller vibration", pal.alt ? f_body_semi : f_body, br_card_txt);
+                draw_txt(kContentX + 16, 425, 390, 18, L"Vibrate on curbs, crashes, and off-track driving", f_sub, br_card_sub);
+                DrawToggleSwitch(g, kContentX + kContentW - 60, 412, sp_rumble.val, HitKind::ToggleRumble);
+
+                swprintf_s(val_buf, L"%d%%", static_cast<int>(std::lround(cfg.gamepad_rumble_strength * 100.0f)));
+                draw_txt(kContentX + 16, 450, 200, 50, L"Vibration strength", pal.alt ? f_body_semi : f_body,
+                         cfg.gamepad_rumble ? br_card_txt : br_card_sub);
+                DrawSlider(g, f_mono, kContentX + 240, 450, kContentW - 256, 50,
+                           cfg.gamepad_rumble_strength, val_buf, HitKind::SliderRumbleStrength, !cfg.gamepad_rumble);
+
+                draw_txt(kContentX, 510, kContentW, 20,
+                         L"Hold Shift while scrolling to go sideways. Esc unlocks the mouse.",
+                         f_sub, pal.alt ? br_sec : br_mut);
             }
-
-            // Section: Gamepad (y=414..532)
-            draw_txt(kContentX, 414, 140, 18, L"Gamepad", f_sub_semi, pal.alt ? br_text : br_sec);
-            draw_txt(kContentX + 180, 414, kContentW - 180, 18, L"Xbox · PlayStation · Switch Pro", f_sub, pal.alt ? br_sec : br_mut, &sf_right);
-
-            DrawGroupedContainer(g, kContentX, 436, kContentW, 96, {468, 500});
-            auto draw_pad_cell = [&](int x, int y, const wchar_t* act, const wchar_t* bind) {
-                draw_txt(x, y, 76, 32, act, f_sub_semi, br_card_sub);
-                draw_txt(x + 76, y, 174, 32, bind, f_sub, br_card_txt);
-            };
-            draw_pad_cell(kContentX + 16,  436, L"Throttle",  L"A / Cross, RT / R2");
-            draw_pad_cell(kContentX + 276, 436, L"Camera",    L"LB / L1, Y / Triangle");
-            draw_pad_cell(kContentX + 16,  468, L"Brake",     L"X / Square, LT / L2");
-            draw_pad_cell(kContentX + 276, 468, L"Look back", L"RB / R1, B / Circle");
-            draw_pad_cell(kContentX + 16,  500, L"Steer",     L"Left stick, D-Pad");
-            draw_pad_cell(kContentX + 276, 500, L"Pause",     L"Menu / Options");
         } else if (active_tab == 3) {
             // Pane 3: Files & saves
             Gdiplus::StringFormat sf_wrap;
@@ -2787,10 +3148,10 @@ public:
                      f_sub, pal.alt ? br_sec : br_mut);
         }
 
-        // Discreet hidden transparent pear icon in the bottom-right corner margin
+        // Discreet corner icon in the top-right margin
         if (bmp_teto_pear) {
             const int px = kBaseW - 25;
-            const int py = BaseHeight() - 26;
+            const int py = 6;
             const int psz = 21;
             AddZone(px - 2, py - 2, psz + 4, psz + 4, HitKind::PearToggle, 0);
             const bool hov = IsHovered(HitKind::PearToggle, 0);
@@ -2799,6 +3160,12 @@ public:
                                   Sf(static_cast<float>(px)), Sf(static_cast<float>(py)),
                                   Sf(static_cast<float>(psz)), Sf(static_cast<float>(psz)),
                                   alpha);
+        }
+
+        // Snowpile along the bottom edge and falling snow overlay across the launcher
+        if (IsWinterTheme()) {
+            PaintSnowpile(g, cw, ch);
+            PaintSnowflakes(g);
         }
 
         BitBlt(hdc, 0, 0, cw, ch, mem_dc, 0, 0, SRCCOPY);
@@ -2959,6 +3326,14 @@ public:
                 SetToast(L"Unsaved changes");
                 StartAnimTimer();
                 break;
+            case HitKind::ToggleWinterTheme:
+                cfg.ui_theme = (cfg.ui_theme == "winter") ? "" : "winter";
+                sp_winter.target = (cfg.ui_theme == "winter") ? 1.0f : 0.0f;
+                ApplyThemeChrome(true);
+                SaveConfig(config_path, cfg);
+                SetToast(cfg.ui_theme == "winter" ? L"Winter theme on" : L"Winter theme off");
+                StartAnimTimer();
+                break;
             case HitKind::ToggleVerbose:
                 cfg.verbose_logs = !cfg.verbose_logs;
                 sp_verbose.target = cfg.verbose_logs ? 1.0f : 0.0f;
@@ -2976,6 +3351,36 @@ public:
             case HitKind::ToggleDiscordRpc:
                 cfg.discord_rpc = !cfg.discord_rpc;
                 sp_discord_rpc.target = cfg.discord_rpc ? 1.0f : 0.0f;
+                dirty = true;
+                SetToast(L"Unsaved changes");
+                StartAnimTimer();
+                break;
+            case HitKind::ControlsSubTab:
+                if (controls_subtab != idx) {
+                    ReadEditsToConfig();
+                    controls_subtab = std::clamp(idx, 0, 1);
+                    sp_ctrl_subtab.target = static_cast<float>(controls_subtab);
+                    UpdateTabVisibility();
+                    StartAnimTimer();
+                }
+                break;
+            case HitKind::ToggleMouseScroll:
+                cfg.mouse_wheel_scroll = !cfg.mouse_wheel_scroll;
+                sp_mouse_scroll.target = cfg.mouse_wheel_scroll ? 1.0f : 0.0f;
+                dirty = true;
+                SetToast(L"Unsaved changes");
+                StartAnimTimer();
+                break;
+            case HitKind::ToggleMouseSteer:
+                cfg.mouse_steering = !cfg.mouse_steering;
+                sp_mouse_steer.target = cfg.mouse_steering ? 1.0f : 0.0f;
+                dirty = true;
+                SetToast(L"Unsaved changes");
+                StartAnimTimer();
+                break;
+            case HitKind::ToggleRumble:
+                cfg.gamepad_rumble = !cfg.gamepad_rumble;
+                sp_rumble.target = cfg.gamepad_rumble ? 1.0f : 0.0f;
                 dirty = true;
                 SetToast(L"Unsaved changes");
                 StartAnimTimer();
@@ -3005,27 +3410,43 @@ public:
             }
             case HitKind::BtnResetKeys: {
                 PcConfig def;
-                cfg.steer_ramp_rate = def.steer_ramp_rate;
-                cfg.steer_return_rate = def.steer_return_rate;
-                cfg.key_throttle = def.key_throttle;
-                cfg.key_throttle_2 = def.key_throttle_2;
-                cfg.key_brake = def.key_brake;
-                cfg.key_brake_2 = def.key_brake_2;
-                cfg.key_left = def.key_left;
-                cfg.key_left_2 = def.key_left_2;
-                cfg.key_right = def.key_right;
-                cfg.key_right_2 = def.key_right_2;
-                cfg.key_camera = def.key_camera;
-                cfg.key_camera_2 = def.key_camera_2;
-                cfg.key_rear_view = def.key_rear_view;
-                cfg.key_rear_view_2 = def.key_rear_view_2;
-                cfg.key_confirm = def.key_confirm;
-                cfg.key_back = def.key_back;
-                cfg.key_pause = def.key_pause;
-                cfg.key_pause_2 = def.key_pause_2;
-                PopulateEditsFromConfig();
+                if (controls_subtab == 0) {
+                    cfg.steer_ramp_rate = def.steer_ramp_rate;
+                    cfg.steer_return_rate = def.steer_return_rate;
+                    cfg.key_throttle = def.key_throttle;
+                    cfg.key_throttle_2 = def.key_throttle_2;
+                    cfg.key_brake = def.key_brake;
+                    cfg.key_brake_2 = def.key_brake_2;
+                    cfg.key_left = def.key_left;
+                    cfg.key_left_2 = def.key_left_2;
+                    cfg.key_right = def.key_right;
+                    cfg.key_right_2 = def.key_right_2;
+                    cfg.key_camera = def.key_camera;
+                    cfg.key_camera_2 = def.key_camera_2;
+                    cfg.key_rear_view = def.key_rear_view;
+                    cfg.key_rear_view_2 = def.key_rear_view_2;
+                    cfg.key_confirm = def.key_confirm;
+                    cfg.key_back = def.key_back;
+                    cfg.key_pause = def.key_pause;
+                    cfg.key_pause_2 = def.key_pause_2;
+                    PopulateEditsFromConfig();
+                    SetToast(L"Keys reset", kColGreen);
+                } else {
+                    cfg.mouse_wheel_scroll = def.mouse_wheel_scroll;
+                    cfg.mouse_steering = def.mouse_steering;
+                    cfg.mouse_steer_sensitivity = def.mouse_steer_sensitivity;
+                    cfg.gamepad_deadzone = def.gamepad_deadzone;
+                    cfg.gamepad_sensitivity = def.gamepad_sensitivity;
+                    cfg.gamepad_rumble = def.gamepad_rumble;
+                    cfg.gamepad_rumble_strength = def.gamepad_rumble_strength;
+                    sp_mouse_scroll.target = cfg.mouse_wheel_scroll ? 1.0f : 0.0f;
+                    sp_mouse_steer.target = cfg.mouse_steering ? 1.0f : 0.0f;
+                    sp_rumble.target = cfg.gamepad_rumble ? 1.0f : 0.0f;
+                    SetToast(L"Mouse & gamepad reset", kColGreen);
+                    StartAnimTimer();
+                }
                 dirty = true;
-                SetToast(L"Controls reset", kColGreen);
+                InvalidateRect(hwnd, nullptr, FALSE);
                 break;
             }
             case HitKind::BtnBrowseApk: {
@@ -3291,9 +3712,13 @@ public:
                 sp_quality.target = static_cast<float>(static_cast<int>(cfg.quality_preset));
                 sp_vsync.target = cfg.vsync ? 1.0f : 0.0f;
                 sp_menu_fps.target = cfg.unlock_menu_fps ? 1.0f : 0.0f;
+                sp_winter.target = (cfg.ui_theme == "winter") ? 1.0f : 0.0f;
                 sp_verbose.target = cfg.verbose_logs ? 1.0f : 0.0f;
                 sp_online_mode.target = cfg.online_mode ? 1.0f : 0.0f;
                 sp_discord_rpc.target = cfg.discord_rpc ? 1.0f : 0.0f;
+                sp_mouse_scroll.target = cfg.mouse_wheel_scroll ? 1.0f : 0.0f;
+                sp_mouse_steer.target = cfg.mouse_steering ? 1.0f : 0.0f;
+                sp_rumble.target = cfg.gamepad_rumble ? 1.0f : 0.0f;
                 sp_auto_update.target = cfg.auto_install_updates ? 1.0f : 0.0f;
                 dirty = true;
                 UpdateTabVisibility();
@@ -3350,6 +3775,7 @@ public:
                     }
                     SaveConfig(config_path, cfg);
                 }
+                StopWinterMusic(true);
                 launch_requested = true;
                 DestroyWindow(hwnd);
                 break;
@@ -3444,6 +3870,11 @@ public:
             case WM_MOUSEMOVE: {
                 int mx = GET_X_LPARAM(lp);
                 int my = GET_Y_LPARAM(lp);
+                if (dragging_slider != HitKind::None) {
+                    ApplySliderAtX(dragging_slider, mx);
+                    SetCursor(LoadCursorW(nullptr, IDC_HAND));
+                    return 0;
+                }
                 const HitZone* z = HitTest(mx, my);
                 HitKind nk = z ? z->kind : HitKind::None;
                 int ni = z ? z->index : -1;
@@ -3468,6 +3899,12 @@ public:
                 int mx = GET_X_LPARAM(lp);
                 int my = GET_Y_LPARAM(lp);
                 if (const HitZone* z = HitTest(mx, my)) {
+                    if (IsSliderKind(z->kind)) {
+                        dragging_slider = z->kind;
+                        SetCapture(hwnd);
+                        ApplySliderAtX(z->kind, mx);
+                        return 0;
+                    }
                     pressed_kind = z->kind;
                     pressed_index = z->index;
                     sp_press.target = 0.97f;
@@ -3479,6 +3916,13 @@ public:
             case WM_LBUTTONUP: {
                 int mx = GET_X_LPARAM(lp);
                 int my = GET_Y_LPARAM(lp);
+                if (dragging_slider != HitKind::None) {
+                    ApplySliderAtX(dragging_slider, mx);
+                    dragging_slider = HitKind::None;
+                    if (GetCapture() == hwnd) ReleaseCapture();
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                    return 0;
+                }
                 HitKind pk = pressed_kind;
                 int pi = pressed_index;
                 pressed_kind = HitKind::None;
@@ -3526,6 +3970,7 @@ public:
             }
             case WM_DESTROY:
                 alive_flag->store(false, std::memory_order_release);
+                StopWinterMusic(true);
                 if (anim_timer_on) KillTimer(hwnd, 2);
                 bmp_teto_full.reset();
                 bmp_teto_pear.reset();
@@ -3555,6 +4000,7 @@ bool RunLauncherUi(const LauncherOptions& opts, PcConfig& out_cfg) {
     app.hinst = hinst;
     app.config_path = opts.config_path.empty() ? ResolveDefaultConfigPath() : opts.config_path;
     app.active_tab = std::clamp(opts.initial_tab, 0, 4);
+    app.controls_subtab = std::clamp(opts.initial_controls_subtab, 0, 1);
     app.screenshot_out = opts.screenshot_out;
     app.update_popup_screenshot = opts.update_popup_screenshot;
     app.disable_update_check = opts.disable_update_check;
@@ -3564,7 +4010,7 @@ bool RunLauncherUi(const LauncherOptions& opts, PcConfig& out_cfg) {
 
     app.cfg = LoadConfig(app.config_path);
     SaveDefaultConfigIfMissing(app.config_path, app.cfg);
-    app.pal = ThemePalette::Make(app.cfg.ui_theme == "teto");
+    app.pal = ThemePalette::Make(app.cfg.ui_theme);
     app.data_status = CheckGameDataStatus(app.cfg);
 
     HDC screen_dc = GetDC(nullptr);
@@ -3592,7 +4038,7 @@ bool RunLauncherUi(const LauncherOptions& opts, PcConfig& out_cfg) {
         class_registered = true;
     }
 
-    DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+    DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
     RECT rc{0, 0, app.S(kBaseW), app.S(app.BaseHeight())};
     AdjustWindowRectEx(&rc, style, FALSE, 0);
     int win_w = rc.right - rc.left;

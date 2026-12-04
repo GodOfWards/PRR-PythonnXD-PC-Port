@@ -1,3 +1,7 @@
 #include "rr3_icon.h"
 
-IDI_APP_ICON ICON "rr3_icon.ico"
+IDI_APP_ICON   ICON   "rr3_icon.ico"
+// PRR: issue #1223. Upstream embeds winter_bgm.mp3 here (IDR_WINTER_BGM RCDATA "winter_bgm.mp3").
+// Its source and licence are not stated, so it is kept out of our copy (Tom, 2026-12-04) until
+// PythonnXD states them. Without the resource, the Winter theme keeps its snow and plays no music
+// (FindResourceW finds nothing).

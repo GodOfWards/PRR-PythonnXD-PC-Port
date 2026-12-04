@@ -83,8 +83,11 @@ void TestKeyboardSmoothSteeringRamp() {
         struct BtnCall { int32_t dev; uint32_t pressed; int32_t ord; };
         std::vector<BtnCall> calls;
         int disc_calls = 0;
+        int kb_conn_calls = 0;
         loader.RegisterHostFunction("Java_com_firemint_realracing_ControllerManager_ControllerConnectedJNI",
-                                    [](CpuContext&) {});
+                                    [&kb_conn_calls](CpuContext& c) {
+                                        if (static_cast<int32_t>(c.GetW(4)) == PcInput::kKeyboardDeviceId) ++kb_conn_calls;
+                                    });
         loader.RegisterHostFunction("Java_com_firemint_realracing_ControllerManager_ControllerDisconnectedJNI",
                                     [&disc_calls](CpuContext&) { ++disc_calls; });
         loader.RegisterHostFunction("Java_com_firemint_realracing_ControllerManager_SetJoystickValueJNI",
@@ -99,11 +102,12 @@ void TestKeyboardSmoothSteeringRamp() {
         kb.Init(cfg);
         // Must NOT announce virtual keyboard controller before any driving key is pressed
         kb.DispatchToGuest(cpu, loader, jvm, 0);
-        CHECK(!kb.HasAnyControllerAnnounced());
+        CHECK(kb_conn_calls == 0);
+        if (kb.ConnectedGamepadCount() == 0) CHECK(!kb.HasAnyControllerAnnounced());
         kb.SetKeyState(SDLK_c, true); // Camera -> Rr3Button::Y (ordinal 3)
         kb.UpdateFrame(0.016f);
         kb.DispatchToGuest(cpu, loader, jvm, 0);
-        CHECK(kb.HasAnyControllerAnnounced());
+        CHECK(kb_conn_calls == 1 && kb.HasAnyControllerAnnounced());
         CHECK(calls.size() == 1);
         CHECK(calls[0].dev == PcInput::kKeyboardDeviceId);
         CHECK(calls[0].pressed == 1u);
@@ -112,10 +116,10 @@ void TestKeyboardSmoothSteeringRamp() {
         kb.ResetAllInputs();
         kb.DispatchToGuest(cpu, loader, jvm, 0);
         CHECK(calls.size() == 2 && calls[1].pressed == 0u && calls[1].ord == static_cast<int32_t>(Rr3Button::Y));
-        // Mouse click in menu disconnects virtual keyboard controller cleanly when no pad is attached
+        // Mouse clicks/motion must NOT disconnect the virtual keyboard controller once announced
         kb.OnMouseClick();
         kb.DispatchToGuest(cpu, loader, jvm, 0);
-        CHECK(!kb.HasAnyControllerAnnounced() && disc_calls == 1);
+        CHECK(kb.HasAnyControllerAnnounced() && disc_calls == 0);
     }
 
     // Verify keyboard remapping: Space -> Brake (X + L2 + LTrigger, NOT L1 rear_view),
@@ -166,20 +170,32 @@ void TestKeyboardSmoothSteeringRamp() {
         kb.DispatchToGuest(cpu, loader, jvm, 1);
         btn_calls.clear();
 
-        // V -> Look Back (L1 = rear_view), C -> Camera (Y), Esc -> Pause (Start) + Android Back keycode 4
+        // V -> Look Back (L1 = rear_view), C -> Camera (Y),
+        // Esc -> Android Back keycode 4 ONLY (must NOT also assert Start, which causes double-toggle pause/unpause),
+        // P -> Start (non-Back secondary pause key)
         kb.SetKeyState(SDLK_v, true);
         kb.SetKeyState(SDLK_c, true);
         kb.SetKeyState(SDLK_ESCAPE, true);
         kb.DispatchToGuest(cpu, loader, jvm, 1);
-        bool saw_v_rear = false, saw_c_cam = false, saw_esc_pause = false, saw_b = false;
+        bool saw_v_rear = false, saw_c_cam = false, saw_esc_start = false, saw_b = false;
         for (const auto& b : btn_calls) {
             if (b.pressed && b.ord == static_cast<int32_t>(Rr3Button::L1)) saw_v_rear = true;
             if (b.pressed && b.ord == static_cast<int32_t>(Rr3Button::Y)) saw_c_cam = true;
-            if (b.pressed && b.ord == static_cast<int32_t>(Rr3Button::Start)) saw_esc_pause = true;
+            if (b.pressed && b.ord == static_cast<int32_t>(Rr3Button::Start)) saw_esc_start = true;
             if (b.pressed && b.ord == static_cast<int32_t>(Rr3Button::B)) saw_b = true;
         }
-        CHECK(saw_v_rear && saw_c_cam && saw_esc_pause && !saw_b);
+        CHECK(saw_v_rear && saw_c_cam && !saw_esc_start && !saw_b);
         CHECK(android_keys.size() == 1 && android_keys[0].first == 4 && android_keys[0].second);
+
+        btn_calls.clear();
+        android_keys.clear();
+        kb.SetKeyState(SDLK_p, true);
+        kb.DispatchToGuest(cpu, loader, jvm, 1);
+        bool saw_p_start = false;
+        for (const auto& b : btn_calls) {
+            if (b.pressed && b.ord == static_cast<int32_t>(Rr3Button::Start)) saw_p_start = true;
+        }
+        CHECK(saw_p_start && android_keys.empty());
     }
 
     std::printf("  [PASS] test_keyboard_smooth_steering_ramp (incl. Space=Brake, V=LookBack, C=Cam, Esc=Pause)\n");
@@ -269,12 +285,13 @@ void TestVirtualGamepadProfilesAndDetection() {
     CHECK(pad_a && pad_x && pad_rb_rear && pad_lb_cam);
 
     // Detach virtual controller and process removal event
+    const size_t before_detach = in.ConnectedGamepadCount();
     SDL_JoystickID jid = SDL_JoystickGetDeviceInstanceID(dev_idx);
     CHECK(SDL_JoystickDetachVirtual(dev_idx) == 0);
     ev.type = SDL_CONTROLLERDEVICEREMOVED;
     ev.cdevice.which = jid;
     in.ProcessEvent(ev);
-    CHECK(in.ConnectedGamepadCount() == 0);
+    CHECK(in.ConnectedGamepadCount() + 1 == before_detach);
 
     std::printf("  [PASS] test_virtual_gamepad_profiles_and_detection (Xbox/DS4/DualSense/SwitchPro + SDL virtual hotplug)\n");
 }
@@ -963,6 +980,179 @@ void TestConfigQualityVerboseAndDistTools() {
     std::printf("  [PASS] test_config_quality_verbose_and_dist_tools (Quality Low..Ultra VFS, Verbose INI, Save Import/Export+Backup, APK libs+res, 4-GPU DepotProfile, Updater)\n");
 }
 
+void TestMouseScrollSteerStickCurveAndRumble() {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const fs::path tmp = fs::temp_directory_path() / "rr3_test_controls_feel";
+    fs::remove_all(tmp, ec);
+    fs::create_directories(tmp, ec);
+
+    // 1. INI round-trip + clamping for all new mouse & gamepad tuning fields
+    {
+        PcConfig c;
+        c.mouse_wheel_scroll = false;
+        c.mouse_steering = true;
+        c.mouse_steer_sensitivity = 1.75f;
+        c.gamepad_deadzone = 0.22f;
+        c.gamepad_sensitivity = 1.60f;
+        c.gamepad_rumble = false;
+        c.gamepad_rumble_strength = 0.45f;
+        const fs::path ini = tmp / "ctrl.ini";
+        CHECK(SaveConfig(ini, c));
+        PcConfig r = LoadConfig(ini);
+        CHECK(!r.mouse_wheel_scroll);
+        CHECK(r.mouse_steering);
+        CHECK(std::fabs(r.mouse_steer_sensitivity - 1.75f) < 1e-3f);
+        CHECK(std::fabs(r.gamepad_deadzone - 0.22f) < 1e-3f);
+        CHECK(std::fabs(r.gamepad_sensitivity - 1.60f) < 1e-3f);
+        CHECK(!r.gamepad_rumble);
+        CHECK(std::fabs(r.gamepad_rumble_strength - 0.45f) < 1e-3f);
+    }
+
+    // 2. Gamepad stick deadzone & sensitivity response curve invariants
+    {
+        CHECK(PcInput::ApplyStickCurve(0.11f, 0.12f, 1.0f) == 0.0f);
+        CHECK(PcInput::ApplyStickCurve(-0.11f, 0.12f, 1.0f) == 0.0f);
+        CHECK(std::fabs(PcInput::ApplyStickCurve(1.0f, 0.12f, 1.0f) - 1.0f) < 1e-5f);
+        CHECK(std::fabs(PcInput::ApplyStickCurve(-1.0f, 0.12f, 1.0f) + 1.0f) < 1e-5f);
+
+        const float mid_lin  = PcInput::ApplyStickCurve(0.56f, 0.12f, 1.0f);
+        const float mid_soft = PcInput::ApplyStickCurve(0.56f, 0.12f, 0.6f);
+        const float mid_fast = PcInput::ApplyStickCurve(0.56f, 0.12f, 1.8f);
+        CHECK(std::fabs(mid_lin - 0.5f) < 1e-4f);
+        CHECK(mid_soft > 0.0f && mid_soft < mid_lin);
+        CHECK(mid_fast > mid_lin && mid_fast < 1.0f);
+        CHECK(std::fabs(PcInput::ApplyStickCurve(-0.56f, 0.12f, 1.8f) + mid_fast) < 1e-5f);
+    }
+
+    // 3. Analog mouse steering (opt-in, sensitivity scaling, keyboard priority, clean reset)
+    {
+        PcConfig c;
+        c.mouse_steering = false;
+        PcInput in;
+        in.Init(c);
+        in.SetMouseSteeringActive(true);
+        CHECK(!in.IsMouseSteeringActive());
+
+        c.mouse_steering = true;
+        c.mouse_steer_sensitivity = 1.5f;
+        in.Init(c);
+        in.ToggleMouseSteering();
+        CHECK(in.IsMouseSteeringActive());
+        CHECK(in.HasAnyKeyboardDriveInput());
+        in.OnRelativeMouseMove(100);
+        CHECK(in.MouseSteer() > 0.4f && in.MouseSteer() < 0.7f);
+        CHECK(std::fabs(in.EffectiveSteer() - in.MouseSteer()) < 1e-5f);
+        in.OnRelativeMouseMove(1000);
+        CHECK(std::fabs(in.MouseSteer() - 1.0f) < 1e-5f);
+
+        // Holding keyboard steer takes priority and decays mouse_steer back toward center
+        in.SetKeyState(SDLK_a, true);
+        in.UpdateFrame(0.05f);
+        CHECK(in.EffectiveSteer() < 0.0f);
+        in.SetKeyState(SDLK_a, false);
+
+        in.ResetAllInputs();
+        CHECK(!in.IsMouseSteeringActive());
+        CHECK(in.MouseSteer() == 0.0f);
+    }
+
+    // 4. Mouse-wheel smooth touch-scroll synthesizer
+    {
+        PcConfig c;
+        c.mouse_wheel_scroll = true;
+        PcInput in;
+        in.Init(c);
+        std::vector<TouchSynthEvent> evs;
+        in.OnMouseWheel(0.0f, -1.0f, false, 640.0f, 360.0f, 1280, 720);
+        CHECK(in.IsWheelScrollActive());
+
+        int begins = 0, moves = 0, ends = 0;
+        float first_x = 0.0f, last_x = 0.0f;
+        for (int step = 0; step < 12; ++step) {
+            if (in.StepWheelScroll(0.016f, evs)) {
+                for (const auto& ev : evs) {
+                    CHECK(ev.pointer_id == 1);
+                    if (ev.kind == TouchSynthKind::Begin) { ++begins; first_x = ev.x; }
+                    else if (ev.kind == TouchSynthKind::Move) { ++moves; last_x = ev.x; }
+                    else if (ev.kind == TouchSynthKind::End) { ++ends; last_x = ev.x; }
+                }
+            }
+        }
+        CHECK(begins == 1 && moves >= 3 && ends == 1);
+        CHECK(!in.IsWheelScrollActive());
+        CHECK(last_x < first_x - 140.0f); // strong wheel swipe -> advance carousel right with inertia
+
+        // Shift + wheel produces pure horizontal swipe (dy == 0)
+        in.OnMouseWheel(0.0f, 1.0f, true, 640.0f, 360.0f, 1280, 720);
+        CHECK(in.StepWheelScroll(0.02f, evs));
+        for (const auto& ev : evs) {
+            CHECK(std::fabs(ev.y - 360.0f) < 1e-3f);
+        }
+        // Canceling mid-swipe cleanly emits End so touch pointer never sticks
+        in.CancelWheelScroll(evs);
+        CHECK(evs.size() == 1 && evs[0].kind == TouchSynthKind::End);
+        CHECK(!in.IsWheelScrollActive());
+    }
+
+    // 5. FMOD rumble asset classifier & dual-motor mixer
+    {
+        CHECK(PcInput::ClassifyAudioAsset("audio/sfx/tyre_surface/tyres_ripplestrip.wav") == RumbleSoundKind::Curb);
+        CHECK(PcInput::ClassifyAudioAsset("audio/sfx/tyre_surface/tyres_gravel_roll.wav") == RumbleSoundKind::OffTrackRough);
+        CHECK(PcInput::ClassifyAudioAsset("audio/sfx/tyre_surface/tyres_grass_roll.wav") == RumbleSoundKind::OffTrackGrass);
+        CHECK(PcInput::ClassifyAudioAsset("audio/sfx/car_damage/impact_wall_high_1.wav") == RumbleSoundKind::ImpactHigh);
+        CHECK(PcInput::ClassifyAudioAsset("audio/sfx/car_damage/scrape_wall.wav") == RumbleSoundKind::Scrape);
+        CHECK(PcInput::ClassifyAudioAsset("audio/sfx/gearshifts/gear_shift_up1.wav") == RumbleSoundKind::GearShift);
+        CHECK(PcInput::ClassifyAudioAsset("audio/sfx/menu_sfx/menu_click.wav") == RumbleSoundKind::None);
+        CHECK(PcInput::ClassifyAudioAsset("audio/music/Menu_Music.mp3") == RumbleSoundKind::None);
+        CHECK(PcInput::ClassifyAudioAsset("audio/sfx/tyre_surface/tyres_asphalt_roll.wav") == RumbleSoundKind::None);
+
+        PcConfig c;
+        c.gamepad_rumble = true;
+        c.gamepad_rumble_strength = 0.80f;
+        PcInput in;
+        in.Init(c);
+
+        // Continuous curb channel scales with volume and stops on pause/stop
+        in.OnFmodChannelGroupCreated(0x9001, "Tyres");
+        in.OnFmodSoundCreated(0x1001, "audio/sfx/tyre_surface/tyres_ripplestrip.wav");
+        in.OnFmodPlaySound(0x1001, 0x2001, true);
+        in.OnFmodChannelSetGroup(0x2001, 0x9001);
+        in.OnFmodChannelSetVolume(0x2001, 0.75f);
+        in.UpdateFrame(0.016f);
+        CHECK(in.CurrentRumbleLow() == 0.0f && in.CurrentRumbleHigh() == 0.0f); // still paused
+
+        in.OnFmodChannelSetPaused(0x2001, false);
+        in.UpdateFrame(0.016f);
+        CHECK(in.CurrentRumbleLow() > 0.2f && in.CurrentRumbleHigh() > 0.4f);
+
+        in.OnFmodChannelGroupPaused(0x9001, true);
+        in.UpdateFrame(0.016f);
+        CHECK(in.CurrentRumbleLow() == 0.0f && in.CurrentRumbleHigh() == 0.0f);
+        in.OnFmodChannelStopped(0x2001);
+
+        // One-shot wall impact triggers on unpause and decays cleanly back to zero
+        in.OnFmodSoundCreated(0x1002, "audio/sfx/car_damage/impact_wall_high_2.wav");
+        in.OnFmodPlaySound(0x1002, 0x2002, true);
+        in.OnFmodChannelSetVolume(0x2002, 1.0f);
+        in.OnFmodChannelSetPaused(0x2002, false);
+        in.UpdateFrame(0.016f);
+        CHECK(in.CurrentRumbleLow() > 0.7f && in.CurrentRumbleHigh() > 0.6f);
+        for (int i = 0; i < 30; ++i) in.UpdateFrame(0.016f);
+        CHECK(in.CurrentRumbleLow() == 0.0f && in.CurrentRumbleHigh() == 0.0f);
+
+        // Respects gamepad_rumble = false
+        c.gamepad_rumble = false;
+        in.Init(c);
+        in.TriggerRumblePulse(1.0f, 1.0f, 0.2f);
+        in.UpdateFrame(0.016f);
+        CHECK(in.CurrentRumbleLow() == 0.0f && in.CurrentRumbleHigh() == 0.0f);
+    }
+
+    fs::remove_all(tmp, ec);
+    std::printf("  [PASS] test_mouse_scroll_steer_stick_curve_and_rumble (INI, StickCurve, MouseSteer, WheelScroll, FMOD Rumble)\n");
+}
+
 } // namespace
 
 int main() {
@@ -975,6 +1165,7 @@ int main() {
     TestDynamicResizeAndSupersamplingFbo();
     TestWindowAutoFitAndModes();
     TestConfigQualityVerboseAndDistTools();
+    TestMouseScrollSteerStickCurveAndRumble();
 
     SDL_Quit();
     std::printf("test_input_resize ALL PASSED\n");

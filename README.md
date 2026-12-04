@@ -1,5 +1,5 @@
 ![RR3 PC Port](port/assets/pcport.png)
- # Real Racing 3 PC Port
+ # Real Racing 3 PC Port (And Merry Christmas to you! 🎄❄️🎁)
 
 [![Release](https://img.shields.io/github/v/release/PythonnXD/Real-Racing-3-PC-Port)](https://github.com/PythonnXD/Real-Racing-3-PC-Port/releases)
 [![Downloads](https://img.shields.io/github/downloads/PythonnXD/Real-Racing-3-PC-Port/total)](https://github.com/PythonnXD/Real-Racing-3-PC-Port/releases)
@@ -45,7 +45,10 @@ the top. Upstream's own text below is unchanged.
   first. Extract copies the new libs before deleting the old ones.
 - **Smaller fixes:** the Discord connection checks it's talking to your
   own Discord; the download cache is cleared only when you pick another
-  data folder; a full-strength stack canary.
+  data folder; a full-strength stack canary; the gamepad-cursor hook
+  writes only inside the game lib's code.
+- **No winter music yet.** The Winter theme's music file is not in this
+  fork for now; the theme shows its snow and plays no music.
 
 Part of Project Resurrection's work on Real Racing 3. Not affiliated
 with, endorsed or supported by Electronic Arts. Like upstream, this fork
@@ -93,7 +96,7 @@ Your original APK and `com.ea.games.r3_row` folder are never modified. Everythin
 ## System requirements
 
 > [!IMPORTANT]
-> Both 64-bit Windows and a 64-bit (`arm64-v8a`) Android APK are required. 32-bit Windows and `armeabi-v7a` APKs are not supported.
+> Both 64-bit Windows and a 64-bit (`arm64-v8a`) Android APK and `armeabi-v7a` APKs are required. 32-bit Windows are not supported.
 
 | | Minimum | Recommended |
 | --- | --- | --- |
